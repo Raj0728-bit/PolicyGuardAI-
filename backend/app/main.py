@@ -88,19 +88,9 @@ async def unhandled_exception_handler(_request: Request, _exc: Exception):
 
 raw_origins = os.getenv(
     "ALLOWED_ORIGINS",
-    "http://localhost:5500,http://127.0.0.1:5500,http://localhost:3000,http://127.0.0.1:3000",
+    "http://localhost:5500,http://127.0.0.1:5500,http://localhost:8000,http://127.0.0.1:8000,http://localhost:3000,http://127.0.0.1:3000",
 )
 origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_origin_regex=r"^chrome-extension://.*$",
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
-)
-
 
 FORCE_HTTPS = os.getenv("FORCE_HTTPS", "false").lower() == "true"
 _ANOMALY_WINDOW_SEC = 60
@@ -165,6 +155,17 @@ async def add_security_headers(request: Request, call_next):
         response.headers["Cache-Control"] = "no-store, max-age=0"
         response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
     return response
+
+
+# Register CORSMiddleware AFTER security middleware so it sits outermost and wraps all error responses
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_origin_regex=r"^(chrome-extension://.*|https://.*\.fly\.dev|http://(localhost|127\.0\.0\.1)(:\d+)?)$",
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-CI-Token"],
+)
 
 
 def _log_audit(

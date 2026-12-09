@@ -2,12 +2,19 @@
   "use strict";
 
   function defaultApiBase() {
-    const saved = localStorage.getItem("pg_api_base");
-    if (saved) return saved;
-    if (location.port === "8000" || (!location.port && location.hostname !== "127.0.0.1" && location.hostname !== "localhost")) {
-      return "/api/v1";
+    if (location.protocol === "file:") {
+      return "http://127.0.0.1:8000/api/v1";
     }
-    return "http://127.0.0.1:8000/api/v1";
+    const sameOriginApi = `${location.origin}/api/v1`;
+    const isLocalHost = location.hostname === "127.0.0.1" || location.hostname === "localhost";
+    const saved = localStorage.getItem("pg_api_base");
+
+    // On cloud/Fly.io or single-port :8000 deployments, always use current origin to avoid CORS / mixed-content Failed to fetch
+    if (!isLocalHost || location.port === "8000") {
+      if (saved && saved.startsWith(location.origin)) return saved;
+      return sameOriginApi;
+    }
+    return saved || "http://127.0.0.1:8000/api/v1";
   }
 
   const DEMO_PRESETS = {
@@ -50,6 +57,11 @@
   };
 
   const $ = (id) => document.getElementById(id);
+
+  // Sync API endpoint field immediately on load (even before authentication)
+  if ($("apiUrlInput")) {
+    $("apiUrlInput").value = state.apiBase;
+  }
 
   function showToast(message, isError = false) {
     const el = document.createElement("div");
@@ -203,7 +215,9 @@
   $("authForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     $("authError").classList.add("hidden");
-    state.apiBase = $("apiUrlInput").value.trim().replace(/\/+$/, "");
+    const rawEndpoint = ($("apiUrlInput").value || "").trim().replace(/\/+$/, "");
+    state.apiBase = rawEndpoint || defaultApiBase();
+    $("apiUrlInput").value = state.apiBase;
     localStorage.setItem("pg_api_base", state.apiBase);
 
     const payload = {
@@ -230,7 +244,11 @@
 
       await enterApp();
     } catch (err) {
-      $("authError").textContent = err.message;
+      const msg =
+        err && err.name === "TypeError" && /fetch/i.test(err.message || "")
+          ? `Cannot reach backend at ${state.apiBase}. Ensure the server is running and matches this origin.`
+          : err.message;
+      $("authError").textContent = msg;
       $("authError").classList.remove("hidden");
     }
   });
