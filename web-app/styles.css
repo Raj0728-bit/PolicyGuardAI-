@@ -165,7 +165,7 @@ input:focus, select:focus, textarea:focus {
   font-weight: 600;
   font-size: 13px;
   cursor: pointer;
-  transition: transform 0.12s, background 0.2s, border-color 0.2s, opacity 0.2s;
+  transition: transform 0.16s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.2s, border-color 0.2s, opacity 0.2s;
   white-space: nowrap;
 }
 
@@ -227,7 +227,7 @@ input:focus, select:focus, textarea:focus {
   padding: 16px;
 }
 
-.modal-card { width: min(480px, 100%); max-height: 90vh; overflow-y: auto; animation: modalPopIn 0.22s cubic-bezier(0.16, 1, 0.3, 1); }
+.modal-card { width: min(480px, 100%); max-height: 90vh; overflow-y: auto; animation: modalPopIn 0.28s cubic-bezier(0.34, 1.56, 0.64, 1); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
 .modal-divider { height: 1px; background: var(--border); margin: 18px 0 4px; }
 .cmd-card { width: min(560px, 100%); padding: 14px; }
@@ -533,7 +533,8 @@ input:focus, select:focus, textarea:focus {
 .heatmap-table { width: 100%; border-collapse: separate; border-spacing: 6px; font-size: 12.5px; }
 .heatmap-table th { text-align: center; color: var(--text-muted); font-weight: 600; padding: 6px 8px; font-size: 12px; }
 .heatmap-table th:first-child { text-align: left; }
-.heatmap-row { cursor: pointer; transition: transform 0.14s ease; }
+.heatmap-row { cursor: pointer; transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1); }
+.heatmap-row:hover { transform: translateX(3px); }
 .heatmap-row:hover td:first-child { color: var(--cyan); }
 .heatmap-cell {
   text-align: center;
@@ -542,7 +543,9 @@ input:focus, select:focus, textarea:focus {
   font-family: var(--font-mono);
   font-weight: 700;
   border: 1px solid transparent;
+  transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), filter 0.18s ease;
 }
+.heatmap-row:hover .heatmap-cell { transform: scale(1.03); filter: brightness(1.08); }
 .hm-low { background: rgba(52, 211, 153, 0.18); color: #34d399; border-color: rgba(52, 211, 153, 0.3); }
 .hm-med { background: rgba(251, 191, 36, 0.2); color: #fbbf24; border-color: rgba(251, 191, 36, 0.35); }
 .hm-high { background: rgba(244, 63, 94, 0.24); color: #fb7185; border-color: rgba(244, 63, 94, 0.42); }

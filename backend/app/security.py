@@ -250,6 +250,30 @@ def redact_pii(text: str) -> tuple[str, int, dict[str, int]]:
     return cleaned, total_count, breakdown
 
 
+# --- Prompt Injection & Payload Sanitization ---
+INJECTION_PATTERNS = [
+    r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions",
+    r"disregard\s+(?:all\s+)?(?:previous|system)\s+(?:instructions|prompts?)",
+    r"reveal\s+(?:your\s+)?(?:system\s+prompt|hidden\s+instructions|api\s+key)",
+    r"<\|im_start\|>|<\|endoftext\|>|###\s*system\s*:",
+    r"you\s+are\s+now\s+(?:dan|unrestricted|jailbroken)",
+]
+
+
+def detect_and_sanitize_prompt_injection(text: str) -> tuple[str, list[str]]:
+    """
+    Detects and neutralizes prompt-injection directives in untrusted user/document input.
+    Returns (sanitized_text, matched_patterns).
+    """
+    hits: list[str] = []
+    cleaned = text
+    for pat in INJECTION_PATTERNS:
+        if re.search(pat, cleaned, flags=re.IGNORECASE):
+            hits.append(pat)
+            cleaned = re.sub(pat, "[NEUTRALIZED_DIRECTIVE]", cleaned, flags=re.IGNORECASE)
+    return cleaned, hits
+
+
 # --- Upload Sanitization & Magic-Byte Signature Verification ---
 def sanitize_filename(filename: str | None) -> str:
     base = os.path.basename(filename or "untitled.txt")

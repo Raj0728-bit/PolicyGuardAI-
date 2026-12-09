@@ -16,3 +16,5 @@ chroma_store/
 .DS_Store
 Thumbs.db
 .vscode/
+ci_incidents/
+*.log

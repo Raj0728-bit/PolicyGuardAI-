@@ -1,21 +1,27 @@
-name: PolicyGuard AI CI & Security Verification
+name: PolicyGuard AI Zero-Trust CI/CD & Self-Healing Pipeline
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
   pull_request:
-    branches: [main, master]
+    branches: [main]
+
+# Strict least-privilege default permissions for all GitHub Actions jobs
+permissions:
+  contents: read
 
 jobs:
-  backend-tests:
-    name: Backend Security & API Tests
+  sast-and-unit-tests:
+    name: SAST, Secret Audit & Security Tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify secret & runtime hygiene
+      - name: Verify secret & runtime exclusion
         run: |
           if [ -f "backend/.env" ]; then
             echo "ERROR: backend/.env must never be committed!"
@@ -33,44 +39,132 @@ jobs:
           cache: "pip"
           cache-dependency-path: "backend/requirements.txt"
 
-      - name: Install system OCR & Python dependencies
+      - name: Install dependencies & Bandit SAST
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
           python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt
+          pip install -r backend/requirements.txt bandit
+
+      - name: Run Zero-Trust SAST Audit & Bandit Scan
+        run: |
+          python scripts/security_audit.py
+          bandit -r backend/app -ll -q
 
       - name: Validate Chrome Extension Manifest & Python syntax
         run: |
-          python -m compileall backend/app backend/tests
+          python -m compileall -q backend/app backend/tests scripts
           python -c "import json; m = json.load(open('extension/manifest.json')); assert m['manifest_version'] == 3; print('Extension v' + m['version'])"
 
-      - name: Run pytest security & integration suite
+      - name: Run pytest security, RBAC, NLQ, CI/CD & integration suite
         working-directory: backend
         run: pytest -v
 
-  docker-smoke:
-    name: Docker Production Image Build
+  container-dast-gate:
+    name: Container Build & Live DAST Gate
     runs-on: ubuntu-latest
-    needs: backend-tests
+    needs: sast-and-unit-tests
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Python for DAST runner
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install httpx for DAST probes
+        run: pip install httpx
+
       - name: Build production Docker image
         run: docker build -t policyguard-ai:ci .
 
-      - name: Smoke-test container healthcheck
+      - name: Boot container & execute Zero-Error DAST Suite
         run: |
           AES_KEY=$(python3 -c "import os,base64; print(base64.b64encode(os.urandom(32)).decode())")
           JWT_KEY=$(python3 -c "import secrets; print(secrets.token_hex(32))")
           docker run -d --name pg-ci -p 8000:8000 \
             -e ENVIRONMENT=production \
+            -e ALLOW_PRIVATE_WEBHOOKS=true \
             -e JWT_SECRET_KEY="$JWT_KEY" \
             -e AES_ENCRYPTION_KEY="$AES_KEY" \
-            -e ALLOWED_ORIGINS="http://localhost:8000" \
+            -e ALLOWED_ORIGINS="http://127.0.0.1:8000" \
             policyguard-ai:ci
-          sleep 8
-          curl -fsS http://127.0.0.1:8000/api/v1/health
-          curl -fsS -o /dev/null http://127.0.0.1:8000/
-          docker rm -f pg-ci
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:8000/api/v1/health >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          python scripts/dast_smoke_check.py --base-url http://127.0.0.1:8000 2>&1 | tee dast.log
+
+      - name: Autonomous Self-Heal Diagnostics on DAST Failure
+        if: failure()
+        env:
+          SECURITY_ALERT_WEBHOOK_URL: ${{ secrets.SECURITY_ALERT_WEBHOOK_URL }}
+          SECURITY_ALERT_SECRET: ${{ secrets.SECURITY_ALERT_SECRET }}
+        run: |
+          docker logs pg-ci >> dast.log 2>&1 || true
+          python scripts/self_heal_ci.py --log-file dast.log --out-dir ./ci_incidents
+
+      - name: Upload Incident Diagnostic Report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dast-incident-report
+          path: ./ci_incidents
+
+      - name: Cleanup CI container
+        if: always()
+        run: docker rm -f pg-ci || true
+
+  cloud-deploy-and-verify:
+    name: Automated Cloud Deploy & Self-Healing Verification
+    runs-on: ubuntu-latest
+    needs: container-dast-gate
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install httpx
+        run: pip install httpx
+
+      - name: Trigger Cloud Deploy & Run Post-Deploy Zero-Error Health Checks
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          PRODUCTION_URL: ${{ secrets.PRODUCTION_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ] || [ -z "$PRODUCTION_URL" ]; then
+            echo "Cloud deploy secrets (RENDER_DEPLOY_HOOK_URL / PRODUCTION_URL) not configured yet; skipping remote deploy."
+            exit 0
+          fi
+          curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL" | tee deploy.log
+          for i in $(seq 1 30); do
+            if curl -fsS "$PRODUCTION_URL/api/v1/health" >/dev/null 2>&1; then break; fi
+            sleep 10
+          done
+          python scripts/dast_smoke_check.py --base-url "$PRODUCTION_URL" 2>&1 | tee -a deploy.log
+
+      - name: Autonomous Self-Healing Rollback & Incident Alert
+        if: failure()
+        env:
+          ROLLBACK_HOOK_URL: ${{ secrets.RENDER_ROLLBACK_HOOK_URL }}
+          SECURITY_ALERT_WEBHOOK_URL: ${{ secrets.SECURITY_ALERT_WEBHOOK_URL }}
+          SECURITY_ALERT_SECRET: ${{ secrets.SECURITY_ALERT_SECRET }}
+        run: python scripts/self_heal_ci.py --log-file deploy.log --out-dir ./ci_incidents
+
+      - name: Upload Cloud Deploy Incident Report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-deploy-incident-report
+          path: ./ci_incidents

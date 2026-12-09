@@ -1,7 +1,9 @@
 import os
 import json
+import time
 import secrets
 import hashlib
+from collections import defaultdict, deque
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -43,6 +45,7 @@ from app.security import (
     decrypt_text,
     redact_pii,
     sanitize_filename,
+    detect_and_sanitize_prompt_injection,
 )
 from app.parser import extract_document_data, SUPPORTED_EXTENSIONS
 from app.ai_engine import (
@@ -100,12 +103,26 @@ app.add_middleware(
 
 
 FORCE_HTTPS = os.getenv("FORCE_HTTPS", "false").lower() == "true"
+_ANOMALY_WINDOW_SEC = 60
+_ANOMALY_THRESHOLD = int(os.getenv("ANOMALY_THRESHOLD", "25"))
+_ANOMALY_TRACKER: dict[str, deque[float]] = defaultdict(deque)
 
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     if FORCE_HTTPS and request.headers.get("x-forwarded-proto", "").lower() == "http":
         return JSONResponse(status_code=403, content={"detail": "HTTPS is required in production."})
+
+    ip = get_remote_address(request) or "unknown"
+    now = time.time()
+    bucket = _ANOMALY_TRACKER[ip]
+    while bucket and now - bucket[0] > _ANOMALY_WINDOW_SEC:
+        bucket.popleft()
+    if len(bucket) >= _ANOMALY_THRESHOLD:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Anomalous request burst detected. Temporarily throttled."},
+        )
 
     content_length = request.headers.get("content-length")
     content_type = request.headers.get("content-type", "")
@@ -118,6 +135,21 @@ async def add_security_headers(request: Request, call_next):
         return JSONResponse(status_code=413, content={"detail": "Request payload exceeds 2 MB limit."})
 
     response = await call_next(request)
+    if response.status_code in {401, 403, 404} and request.url.path.startswith("/api/"):
+        bucket.append(now)
+        if len(bucket) == 10:
+            try:
+                db = next(get_db())
+                _log_audit(
+                    db,
+                    "ANOMALY_PROBE_DETECTED",
+                    request,
+                    status="blocked",
+                    detail=f"Repeated {response.status_code} responses from {ip} on {request.url.path}",
+                )
+                db.close()
+            except Exception:
+                pass
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
@@ -887,15 +919,25 @@ def ask_document(
         raise HTTPException(status_code=404, detail="Document not found.")
 
     redacted_q, _, _ = redact_pii(body.question)
+    sanitized_q, inj_hits = detect_and_sanitize_prompt_injection(redacted_q)
+    if inj_hits:
+        _log_audit(
+            db,
+            "PROMPT_INJECTION_NEUTRALIZED",
+            request,
+            user_id=user["user_id"],
+            status="blocked",
+            detail=f"Neutralized {len(inj_hits)} injection pattern(s) in Q&A",
+        )
     decrypted_text = _decrypt_doc_field(doc.encrypted_text, user["user_id"])
     result = answer_policy_question(
-        user["user_id"], doc_id, redacted_q, fallback_text=decrypted_text
+        user["user_id"], doc_id, sanitized_q, fallback_text=decrypted_text
     )
 
     qa_row = QAHistory(
         user_id=user["user_id"],
         doc_id=doc_id,
-        encrypted_question=encrypt_text(redacted_q, aad=user["user_id"]),
+        encrypted_question=encrypt_text(sanitized_q, aad=user["user_id"]),
         encrypted_answer=encrypt_text(result["answer"], aad=user["user_id"]),
         citations_json=json.dumps(result.get("citations", [])),
     )
@@ -979,6 +1021,16 @@ def nlq_vault_search(
     db: Session = Depends(get_db),
 ):
     redacted_q, _, _ = redact_pii(body.query)
+    sanitized_q, inj_hits = detect_and_sanitize_prompt_injection(redacted_q)
+    if inj_hits:
+        _log_audit(
+            db,
+            "PROMPT_INJECTION_NEUTRALIZED",
+            request,
+            user_id=user["user_id"],
+            status="blocked",
+            detail=f"Neutralized {len(inj_hits)} injection pattern(s) in NLQ",
+        )
     docs = (
         db.query(PolicyDocument)
         .filter(PolicyDocument.user_id == user["user_id"])
@@ -996,8 +1048,8 @@ def nlq_vault_search(
         }
         for d in docs
     ]
-    result = run_vault_nlq(user["user_id"], redacted_q, docs_with_analysis)
-    _log_audit(db, "NLQ_QUERY", request, user_id=user["user_id"], detail=f"NLQ: {redacted_q[:80]}")
+    result = run_vault_nlq(user["user_id"], sanitized_q, docs_with_analysis)
+    _log_audit(db, "NLQ_QUERY", request, user_id=user["user_id"], detail=f"NLQ: {sanitized_q[:80]}")
     return result
 
 
