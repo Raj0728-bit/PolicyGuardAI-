@@ -243,7 +243,7 @@
     $("userAvatar").textContent = email.slice(0, 1).toUpperCase();
     $("accountModalEmail").textContent = email;
 
-    await Promise.all([checkHealth(), loadDocuments(), loadSecurityOverview()]);
+    await Promise.all([checkHealth(), loadDocuments(), loadSecurityOverview(), loadWebhooks()]);
   }
 
   async function checkHealth() {
@@ -267,7 +267,10 @@
     document.querySelectorAll(".view-section").forEach((v) => v.classList.remove("active"));
     $(`view-${target}`).classList.add("active");
     closeDrawer();
-    if (target === "security") loadSecurityOverview();
+    if (target === "security") {
+      loadSecurityOverview();
+      loadWebhooks();
+    }
   }
 
   document.querySelectorAll(".nav-item").forEach((btn) => {
@@ -413,7 +416,8 @@
 
       setPipelineStep(6);
       finishPipelineAnimation(true);
-      showToast(`Analyzed ${data.filename} (${data.pii_redacted} PII items scrubbed)`);
+      const hookNote = data.webhooks_triggered ? ` + ${data.webhooks_triggered} webhook(s) notified` : "";
+      showToast(`Analyzed ${data.filename} (${data.pii_redacted} PII items scrubbed${hookNote})`);
       state.selectedFile = null;
       fileInput.value = "";
       $("selectedFileName").textContent = "Zero-trust pipeline: Magic-byte check -> Parse -> PII Scrub -> AES-256-GCM -> RAG Index";
@@ -450,7 +454,8 @@
       if (!res.ok) throw new Error(data.detail || "Scan failed.");
 
       finishPipelineAnimation(true);
-      showToast(`Encrypted & analyzed '${data.filename}' (${data.pii_redacted} PII scrubbed)`);
+      const hookNote = data.webhooks_triggered ? ` + ${data.webhooks_triggered} webhook(s) notified` : "";
+      showToast(`Encrypted & analyzed '${data.filename}' (${data.pii_redacted} PII scrubbed${hookNote})`);
       $("scanTitleInput").value = "";
       $("scanTextInput").value = "";
       await Promise.all([loadDocuments(), loadSecurityOverview()]);
@@ -995,7 +1000,172 @@
     }
   }
 
-  $("refreshSecurityBtn").addEventListener("click", loadSecurityOverview);
+  $("refreshSecurityBtn").addEventListener("click", () => {
+    loadSecurityOverview();
+    loadWebhooks();
+  });
+
+  $("exportAuditPdfBtn")?.addEventListener("click", async () => {
+    const btn = $("exportAuditPdfBtn");
+    btn.disabled = true;
+    btn.textContent = "Generating PDF...";
+    try {
+      const res = await apiFetch("/security/audit-pdf");
+      if (!res.ok) throw new Error("Failed to generate Security & Audit PDF.");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "policyguard-security-audit-report.pdf";
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast("Downloaded formatted Security & Audit Trail PDF.");
+      loadSecurityOverview();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Export Audit PDF";
+    }
+  });
+
+  // --- Real-Time High-Risk Webhooks ---
+  async function loadWebhooks() {
+    try {
+      const res = await apiFetch("/webhooks");
+      if (!res.ok) return;
+      const data = await res.json();
+      const hooks = data.webhooks || [];
+      const deliveries = data.deliveries || [];
+
+      $("webhooksList").innerHTML = hooks.length
+        ? hooks
+            .map(
+              (h) => `
+          <div class="defense-item">
+            <div style="min-width:0;">
+              <strong>${escapeHtml(h.name)}</strong>
+              <div class="mono-code">${escapeHtml(h.target_url)}</div>
+              <div class="muted">Threshold &ge; ${h.risk_threshold}/100 • Secret ${escapeHtml(h.secret_hint)}</div>
+            </div>
+            <div class="webhook-actions">
+              <button type="button" class="btn btn-secondary btn-xs wh-toggle" data-id="${escapeHtml(h.id)}" data-active="${h.is_active}">
+                ${h.is_active ? "Active" : "Paused"}
+              </button>
+              <button type="button" class="btn btn-secondary btn-xs wh-test" data-id="${escapeHtml(h.id)}">Test</button>
+              <button type="button" class="btn btn-danger btn-xs wh-del" data-id="${escapeHtml(h.id)}">Del</button>
+            </div>
+          </div>
+        `
+            )
+            .join("")
+        : `<div class="muted">No webhooks configured yet. Add an endpoint above for real-time high-risk alerts.</div>`;
+
+      $("webhookDeliveriesList").innerHTML = deliveries.length
+        ? deliveries
+            .map(
+              (d) => `
+          <div class="defense-item">
+            <div style="min-width:0;">
+              <strong>${escapeHtml(d.event_type)}</strong>
+              <div class="muted">Risk ${d.risk_score}/100 • HTTP ${d.http_status || "ERR"} • ${new Date(d.created_at).toLocaleTimeString()}</div>
+            </div>
+            <span class="pill pill-${d.status === "delivered" ? "low" : "high"}">${escapeHtml(d.status)}</span>
+          </div>
+        `
+            )
+            .join("")
+        : `<div class="muted">No webhook deliveries dispatched yet.</div>`;
+
+      $("webhooksList").querySelectorAll(".wh-toggle").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const nextActive = btn.dataset.active !== "true";
+          const r = await apiFetch(`/webhooks/${btn.dataset.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ is_active: nextActive }),
+          });
+          if (r.ok) {
+            showToast(`Webhook ${nextActive ? "enabled" : "paused"}.`);
+            loadWebhooks();
+          }
+        });
+      });
+
+      $("webhooksList").querySelectorAll(".wh-test").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          btn.textContent = "Sending...";
+          try {
+            const r = await apiFetch(`/webhooks/${btn.dataset.id}/test`, { method: "POST" });
+            const resData = await r.json();
+            showToast(
+              resData.status === "delivered"
+                ? `Test webhook delivered (HTTP ${resData.http_status})`
+                : `Test webhook attempt finished (${resData.http_status || "unreachable"})`,
+              resData.status !== "delivered"
+            );
+            loadWebhooks();
+            loadSecurityOverview();
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "Test";
+          }
+        });
+      });
+
+      $("webhooksList").querySelectorAll(".wh-del").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const r = await apiFetch(`/webhooks/${btn.dataset.id}`, { method: "DELETE" });
+          if (r.ok) {
+            showToast("Webhook removed.");
+            loadWebhooks();
+            loadSecurityOverview();
+          }
+        });
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  $("webhookForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = $("whNameInput").value.trim();
+    const target_url = $("whUrlInput").value.trim();
+    const risk_threshold = Number($("whThresholdInput").value || 70);
+
+    try {
+      const res = await apiFetch("/webhooks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, target_url, risk_threshold }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Failed to add webhook.");
+
+      $("whNameInput").value = "";
+      $("whUrlInput").value = "";
+      $("webhookSecretValue").textContent = data.signing_secret;
+      $("webhookSecretBanner").classList.remove("hidden");
+      showToast(`Webhook '${name}' registered.`);
+      loadWebhooks();
+      loadSecurityOverview();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $("copyWhSecretBtn")?.addEventListener("click", async () => {
+    const val = $("webhookSecretValue").textContent;
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      showToast("Webhook HMAC signing secret copied.");
+    } catch {
+      showToast("Clipboard blocked by browser.", true);
+    }
+  });
 
   $("copyTokenBtn").addEventListener("click", async () => {
     try {

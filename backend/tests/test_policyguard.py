@@ -1,9 +1,14 @@
 import io
 import os
 import sys
+import hmac
 import json
+import time
+import hashlib
+import threading
 import tempfile
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 # Point tests at isolated temp storage before importing app modules
 _TEST_DIR = tempfile.mkdtemp(prefix="pg_test_")
@@ -32,6 +37,7 @@ from app.security import (
     validate_file_signature,
 )
 from app.parser import extract_document_data
+from app.webhooks import validate_webhook_url
 from app.main import app
 
 
@@ -279,3 +285,116 @@ def test_bruteforce_account_lockout():
         json={"email": "locktest@example.com", "password": "ValidPass123"},
     )
     assert locked.status_code == 429
+
+
+def test_realtime_webhooks_hmac_ssrf_and_audit_pdf():
+    with pytest.raises(ValueError):
+        validate_webhook_url("http://169.254.169.254/latest/meta-data/")
+    with pytest.raises(ValueError):
+        validate_webhook_url("ftp://example.com/hook")
+
+    received = []
+
+    class _Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            received.append({
+                "headers": dict(self.headers),
+                "raw": raw,
+                "json": json.loads(raw.decode("utf-8")),
+            })
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Receiver)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        user_a = _register_and_login("wh_alice@example.com")
+        user_b = _register_and_login("wh_bob@example.com")
+        headers_a = {"Authorization": f"Bearer {user_a['access_token']}"}
+        headers_b = {"Authorization": f"Bearer {user_b['access_token']}"}
+
+        # Register webhook
+        wh_resp = client.post(
+            "/api/v1/webhooks",
+            headers=headers_a,
+            json={
+                "name": "SOC Receiver",
+                "target_url": f"http://127.0.0.1:{port}/hook",
+                "risk_threshold": 60,
+            },
+        )
+        assert wh_resp.status_code == 200, wh_resp.text
+        wh_id = wh_resp.json()["webhook"]["id"]
+        secret = wh_resp.json()["signing_secret"]
+
+        # Tenant isolation on webhook endpoints
+        assert client.post(f"/api/v1/webhooks/{wh_id}/test", headers=headers_b).status_code == 404
+        assert client.delete(f"/api/v1/webhooks/{wh_id}", headers=headers_b).status_code == 404
+
+        # Trigger test ping
+        test_ping = client.post(f"/api/v1/webhooks/{wh_id}/test", headers=headers_a)
+        assert test_ping.status_code == 200
+        assert test_ping.json()["status"] == "delivered"
+
+        # Scan a high-risk policy -> triggers background real-time notification
+        scan = client.post(
+            "/api/v1/documents/scan-text",
+            headers=headers_a,
+            json={
+                "title": "Risky AdTech Policy",
+                "text": (
+                    "Contact alerts@adtech.example.com. We sell your personal data to data brokers, "
+                    "collect biometric identifiers, require mandatory binding arbitration, and auto-renew with no refunds."
+                ),
+            },
+        )
+        assert scan.status_code == 200, scan.text
+        assert scan.json()["webhooks_triggered"] == 1
+
+        # Wait briefly for FastAPI BackgroundTasks to finish HTTP delivery
+        deadline = time.time() + 5.0
+        while len(received) < 2 and time.time() < deadline:
+            time.sleep(0.05)
+
+        assert len(received) >= 2
+        alert = next(r for r in received if r["json"].get("event") == "HIGH_RISK_DETECTED")
+        ts = alert["headers"]["X-PolicyGuard-Timestamp"]
+        sig = alert["headers"]["X-PolicyGuard-Signature"]
+        expected_sig = "sha256=" + hmac.new(
+            secret.encode("utf-8"), f"{ts}.".encode("utf-8") + alert["raw"], hashlib.sha256
+        ).hexdigest()
+        assert hmac.compare_digest(sig, expected_sig)
+        assert alert["json"]["risk_score"] >= 60
+        assert "alerts@adtech.example.com" not in alert["raw"].decode("utf-8")
+
+        # Formatted Security & Audit Trail PDF Export
+        pdf_resp = client.get("/api/v1/security/audit-pdf", headers=headers_a)
+        assert pdf_resp.status_code == 200
+        assert pdf_resp.headers["content-type"] == "application/pdf"
+        assert pdf_resp.content.startswith(b"%PDF-")
+
+        pdf_doc = pymupdf.open(stream=pdf_resp.content, filetype="pdf")
+        full_pdf_text = "\n".join(page.get_text("text") for page in pdf_doc)
+        assert "Executive Security & Audit Trail Report" in full_pdf_text
+        assert "AES-256-GCM" in full_pdf_text
+        assert "SOC Receiver" in full_pdf_text
+        assert "Chronological Security Audit Trail" in full_pdf_text
+        pdf_doc.close()
+
+        # Toggle & delete webhook
+        patch_resp = client.patch(f"/api/v1/webhooks/{wh_id}", headers=headers_a, json={"is_active": False})
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["is_active"] is False
+        assert client.delete(f"/api/v1/webhooks/{wh_id}", headers=headers_a).status_code == 200
+    finally:
+        server.shutdown()
+        server.server_close()

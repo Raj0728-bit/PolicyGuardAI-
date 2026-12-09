@@ -1,10 +1,11 @@
 import os
 import json
+import secrets
 import hashlib
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, Request, Query
+from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, Request, Query, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, JSONResponse, Response, FileResponse
 from pydantic import BaseModel, EmailStr, Field
@@ -23,6 +24,8 @@ from app.database import (
     QAHistory,
     RevokedToken,
     SecurityAuditLog,
+    WebhookConfig,
+    WebhookDeliveryLog,
 )
 from app.security import (
     hash_password,
@@ -46,6 +49,12 @@ from app.ai_engine import (
     compare_two_policies,
     _get_gemini_client,
 )
+from app.webhooks import (
+    validate_webhook_url,
+    dispatch_high_risk_webhooks,
+    _deliver_single_webhook,
+)
+from app.pdf_report import generate_security_audit_pdf
 
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_MB", "15")) * 1024 * 1024
 MAX_JSON_BYTES = 2 * 1024 * 1024
@@ -78,7 +87,7 @@ app.add_middleware(
     allow_origins=origins,
     allow_origin_regex=r"^chrome-extension://.*$",
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -169,6 +178,19 @@ class QARequest(BaseModel):
 class CompareRequest(BaseModel):
     doc_id_a: str
     doc_id_b: str
+
+
+class WebhookCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    target_url: str = Field(min_length=8, max_length=500)
+    risk_threshold: int = Field(default=70, ge=0, le=100)
+    signing_secret: Optional[str] = Field(default=None, max_length=256)
+
+
+class WebhookUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    risk_threshold: Optional[int] = Field(default=None, ge=0, le=100)
+    is_active: Optional[bool] = None
 
 
 _FAVICON_SVG = (
@@ -453,6 +475,7 @@ def get_me(user: dict = Depends(get_current_user)):
 @limiter.limit("25/hour")
 async def upload_document(
     request: Request,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -506,6 +529,28 @@ async def upload_document(
         detail=f"Uploaded {safe_name} (risk={doc.risk_score}, pii={pii_count})",
     )
 
+    matching_hooks = (
+        db.query(WebhookConfig)
+        .filter(
+            WebhookConfig.user_id == user["user_id"],
+            WebhookConfig.is_active == True,  # noqa: E712
+            WebhookConfig.risk_threshold <= doc.risk_score,
+        )
+        .count()
+    )
+    if matching_hooks:
+        background_tasks.add_task(
+            dispatch_high_risk_webhooks,
+            user["user_id"],
+            doc.id,
+            doc.filename,
+            doc.category,
+            doc.risk_score,
+            doc.risk_level,
+            pii_count,
+            analysis,
+        )
+
     return {
         "document_id": doc.id,
         "filename": doc.filename,
@@ -517,6 +562,7 @@ async def upload_document(
         "pii_redacted": pii_count,
         "pii_breakdown": pii_breakdown,
         "chunks_indexed": chunks_indexed,
+        "webhooks_triggered": matching_hooks,
         "created_at": doc.created_at.isoformat(),
         "analysis": analysis,
     }
@@ -526,6 +572,7 @@ async def upload_document(
 @limiter.limit("40/hour")
 def scan_webpage_text(
     request: Request,
+    background_tasks: BackgroundTasks,
     body: RawTextScanRequest,
     user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -571,6 +618,28 @@ def scan_webpage_text(
         detail=f"Scanned '{safe_title}' (risk={doc.risk_score}, pii={pii_count})",
     )
 
+    matching_hooks = (
+        db.query(WebhookConfig)
+        .filter(
+            WebhookConfig.user_id == user["user_id"],
+            WebhookConfig.is_active == True,  # noqa: E712
+            WebhookConfig.risk_threshold <= doc.risk_score,
+        )
+        .count()
+    )
+    if matching_hooks:
+        background_tasks.add_task(
+            dispatch_high_risk_webhooks,
+            user["user_id"],
+            doc.id,
+            doc.filename,
+            doc.category,
+            doc.risk_score,
+            doc.risk_level,
+            pii_count,
+            analysis,
+        )
+
     return {
         "document_id": doc.id,
         "filename": doc.filename,
@@ -579,6 +648,7 @@ def scan_webpage_text(
         "pii_redacted": pii_count,
         "pii_breakdown": pii_breakdown,
         "chunks_indexed": chunks_indexed,
+        "webhooks_triggered": matching_hooks,
         "created_at": doc.created_at.isoformat(),
         "analysis": analysis,
     }
@@ -940,3 +1010,281 @@ def export_entire_vault(
         "total_documents": len(exported_docs),
         "documents": exported_docs,
     }
+
+
+@app.get("/api/v1/security/audit-pdf")
+@limiter.limit("20/hour")
+def export_security_audit_pdf(
+    request: Request,
+    event_type: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Exports a formatted multi-page Security & Audit Trail PDF report."""
+    overview = security_overview(user=user, db=db)
+    docs = (
+        db.query(PolicyDocument)
+        .filter(PolicyDocument.user_id == user["user_id"])
+        .order_by(PolicyDocument.created_at.desc())
+        .all()
+    )
+    doc_items = [
+        {
+            "filename": d.filename,
+            "category": d.category,
+            "risk_score": d.risk_score,
+            "pii_redacted": d.pii_redacted_count,
+            "sha256_hash": d.sha256_hash,
+        }
+        for d in docs
+    ]
+
+    log_query = db.query(SecurityAuditLog).filter(SecurityAuditLog.user_id == user["user_id"])
+    if event_type and event_type != "All":
+        log_query = log_query.filter(SecurityAuditLog.event_type == event_type)
+    if status and status != "All":
+        log_query = log_query.filter(SecurityAuditLog.status == status)
+    logs = log_query.order_by(SecurityAuditLog.created_at.desc()).limit(100).all()
+
+    _log_audit(db, "AUDIT_PDF_EXPORT", request, user_id=user["user_id"], detail=f"Exported formatted Security & Audit PDF ({len(logs)} events)")
+
+    audit_items = [
+        {
+            "event_type": log.event_type,
+            "status": log.status,
+            "ip_address": log.ip_address,
+            "detail": log.detail,
+            "created_at": log.created_at.isoformat(),
+        }
+        for log in logs
+    ]
+
+    hooks = (
+        db.query(WebhookConfig)
+        .filter(WebhookConfig.user_id == user["user_id"])
+        .order_by(WebhookConfig.created_at.desc())
+        .all()
+    )
+    deliveries = (
+        db.query(WebhookDeliveryLog)
+        .filter(WebhookDeliveryLog.user_id == user["user_id"])
+        .order_by(WebhookDeliveryLog.created_at.desc())
+        .limit(25)
+        .all()
+    )
+
+    pdf_bytes = generate_security_audit_pdf(
+        user_email=user["email"],
+        metrics=overview["metrics"],
+        defense_layers=overview["defense_layers"],
+        documents=doc_items,
+        audit_logs=audit_items,
+        webhooks=[
+            {
+                "name": h.name,
+                "target_url": h.target_url,
+                "risk_threshold": h.risk_threshold,
+                "is_active": h.is_active,
+            }
+            for h in hooks
+        ],
+        deliveries=[
+            {
+                "event_type": dl.event_type,
+                "status": dl.status,
+                "http_status": dl.http_status,
+                "risk_score": dl.risk_score,
+                "created_at": dl.created_at.isoformat(),
+            }
+            for dl in deliveries
+        ],
+    )
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'attachment; filename="policyguard-security-audit-report.pdf"'
+        },
+    )
+
+
+# --- Real-Time High-Risk Webhooks ---
+@app.get("/api/v1/webhooks")
+def list_webhooks(user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    hooks = (
+        db.query(WebhookConfig)
+        .filter(WebhookConfig.user_id == user["user_id"])
+        .order_by(WebhookConfig.created_at.desc())
+        .all()
+    )
+    deliveries = (
+        db.query(WebhookDeliveryLog)
+        .filter(WebhookDeliveryLog.user_id == user["user_id"])
+        .order_by(WebhookDeliveryLog.created_at.desc())
+        .limit(20)
+        .all()
+    )
+    return {
+        "webhooks": [
+            {
+                "id": h.id,
+                "name": h.name,
+                "target_url": h.target_url,
+                "secret_hint": h.secret_hint,
+                "risk_threshold": h.risk_threshold,
+                "is_active": h.is_active,
+                "created_at": h.created_at.isoformat(),
+            }
+            for h in hooks
+        ],
+        "deliveries": [
+            {
+                "id": dl.id,
+                "webhook_id": dl.webhook_id,
+                "doc_id": dl.doc_id,
+                "event_type": dl.event_type,
+                "risk_score": dl.risk_score,
+                "status": dl.status,
+                "http_status": dl.http_status,
+                "response_excerpt": dl.response_excerpt,
+                "created_at": dl.created_at.isoformat(),
+            }
+            for dl in deliveries
+        ],
+    }
+
+
+@app.post("/api/v1/webhooks")
+@limiter.limit("20/hour")
+def create_webhook(
+    request: Request,
+    body: WebhookCreateRequest,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        validated_url = validate_webhook_url(body.target_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    raw_secret = (body.signing_secret or "").strip() or f"pgwh_{secrets.token_hex(24)}"
+    secret_hint = f"...{raw_secret[-4:]}" if len(raw_secret) >= 4 else "****"
+
+    hook = WebhookConfig(
+        user_id=user["user_id"],
+        name=body.name.strip(),
+        target_url=validated_url,
+        encrypted_secret=encrypt_text(raw_secret, aad=user["user_id"]),
+        secret_hint=secret_hint,
+        risk_threshold=body.risk_threshold,
+        is_active=True,
+    )
+    db.add(hook)
+    db.commit()
+    db.refresh(hook)
+
+    _log_audit(db, "WEBHOOK_CREATED", request, user_id=user["user_id"], detail=f"Created webhook '{hook.name}' (threshold>={hook.risk_threshold})")
+    return {
+        "webhook": {
+            "id": hook.id,
+            "name": hook.name,
+            "target_url": hook.target_url,
+            "secret_hint": hook.secret_hint,
+            "risk_threshold": hook.risk_threshold,
+            "is_active": hook.is_active,
+            "created_at": hook.created_at.isoformat(),
+        },
+        "signing_secret": raw_secret,
+    }
+
+
+@app.post("/api/v1/webhooks/{webhook_id}/test")
+@limiter.limit("30/hour")
+def test_webhook(
+    request: Request,
+    webhook_id: str,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    hook = db.query(WebhookConfig).filter(
+        WebhookConfig.id == webhook_id, WebhookConfig.user_id == user["user_id"]
+    ).first()
+    if not hook:
+        raise HTTPException(status_code=404, detail="Webhook not found.")
+
+    payload = {
+        "event": "WEBHOOK_TEST",
+        "message": "PolicyGuard AI real-time high-risk webhook test ping.",
+        "webhook_id": hook.id,
+        "webhook_name": hook.name,
+        "risk_threshold": hook.risk_threshold,
+    }
+    result = _deliver_single_webhook(
+        db=db,
+        webhook=hook,
+        payload=payload,
+        event_type="WEBHOOK_TEST",
+        doc_id=None,
+        risk_score=hook.risk_threshold,
+    )
+    return result
+
+
+@app.patch("/api/v1/webhooks/{webhook_id}")
+def update_webhook(
+    request: Request,
+    webhook_id: str,
+    body: WebhookUpdateRequest,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    hook = db.query(WebhookConfig).filter(
+        WebhookConfig.id == webhook_id, WebhookConfig.user_id == user["user_id"]
+    ).first()
+    if not hook:
+        raise HTTPException(status_code=404, detail="Webhook not found.")
+
+    if body.name is not None:
+        hook.name = body.name.strip()
+    if body.risk_threshold is not None:
+        hook.risk_threshold = body.risk_threshold
+    if body.is_active is not None:
+        hook.is_active = body.is_active
+    db.commit()
+    db.refresh(hook)
+
+    _log_audit(db, "WEBHOOK_UPDATED", request, user_id=user["user_id"], detail=f"Updated webhook '{hook.name}' (active={hook.is_active})")
+    return {
+        "id": hook.id,
+        "name": hook.name,
+        "target_url": hook.target_url,
+        "secret_hint": hook.secret_hint,
+        "risk_threshold": hook.risk_threshold,
+        "is_active": hook.is_active,
+    }
+
+
+@app.delete("/api/v1/webhooks/{webhook_id}")
+def delete_webhook(
+    request: Request,
+    webhook_id: str,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    hook = db.query(WebhookConfig).filter(
+        WebhookConfig.id == webhook_id, WebhookConfig.user_id == user["user_id"]
+    ).first()
+    if not hook:
+        raise HTTPException(status_code=404, detail="Webhook not found.")
+
+    name = hook.name
+    db.query(WebhookDeliveryLog).filter(
+        WebhookDeliveryLog.webhook_id == webhook_id,
+        WebhookDeliveryLog.user_id == user["user_id"],
+    ).delete()
+    db.delete(hook)
+    db.commit()
+    _log_audit(db, "WEBHOOK_DELETED", request, user_id=user["user_id"], detail=f"Deleted webhook '{name}'")
+    return {"status": "deleted", "webhook_id": webhook_id}

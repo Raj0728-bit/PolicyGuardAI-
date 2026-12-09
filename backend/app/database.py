@@ -96,6 +96,35 @@ class SecurityAuditLog(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
+class WebhookConfig(Base):
+    __tablename__ = "webhook_configs"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String, ForeignKey("users.id"), index=True, nullable=False)
+    name = Column(String, nullable=False)
+    target_url = Column(String, nullable=False)
+    encrypted_secret = Column(Text, nullable=False)
+    secret_hint = Column(String, default="", nullable=False)
+    risk_threshold = Column(Integer, default=70, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class WebhookDeliveryLog(Base):
+    __tablename__ = "webhook_delivery_logs"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String, index=True, nullable=False)
+    webhook_id = Column(String, ForeignKey("webhook_configs.id"), index=True, nullable=False)
+    doc_id = Column(String, nullable=True)
+    event_type = Column(String, nullable=False)
+    risk_score = Column(Integer, default=0, nullable=False)
+    status = Column(String, default="delivered", nullable=False)
+    http_status = Column(Integer, nullable=True)
+    response_excerpt = Column(String, default="", nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
 

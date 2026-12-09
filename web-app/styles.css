@@ -796,6 +796,33 @@ input:focus, select:focus, textarea:focus {
 .bar-track { height: 7px; background: rgba(148, 163, 184, 0.16); border-radius: 99px; overflow: hidden; }
 .bar-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #6366f1); border-radius: 99px; transition: width 0.65s cubic-bezier(0.16, 1, 0.3, 1); }
 
+.webhook-form {
+  display: grid;
+  grid-template-columns: 1.1fr 1.6fr 100px auto;
+  gap: 10px;
+  align-items: center;
+}
+
+.secret-banner {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.webhook-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
 .table-wrap { overflow-x: auto; }
 .audit-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .audit-table th, .audit-table td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); }
@@ -818,6 +845,7 @@ input:focus, select:focus, textarea:focus {
   .workspace-grid, .security-grid, .compare-grid, .compare-scoreboard { grid-template-columns: 1fr; }
   .kpi-grid { grid-template-columns: repeat(2, 1fr); gap: 10px; }
   .compare-controls { grid-template-columns: 1fr; }
+  .webhook-form { grid-template-columns: 1fr; }
   .vs-badge { text-align: center; justify-self: center; padding: 2px 0; }
 }
 

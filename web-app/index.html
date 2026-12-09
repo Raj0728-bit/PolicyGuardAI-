@@ -526,10 +526,48 @@
         <div class="glass-panel" style="margin-top: 20px;">
           <div class="panel-header-row">
             <div>
-              <h2>Security Audit Trail</h2>
-              <p class="muted">Recent authentication, ingestion, export, and right-to-be-forgotten purge events.</p>
+              <h2>Real-Time High-Risk Webhooks</h2>
+              <p class="muted">Receive HMAC-SHA256 signed JSON notifications automatically when any scanned policy meets or exceeds your risk threshold.</p>
             </div>
-            <button id="refreshSecurityBtn" class="btn btn-secondary btn-xs" type="button">Refresh Logs</button>
+          </div>
+
+          <form id="webhookForm" class="webhook-form">
+            <input id="whNameInput" type="text" placeholder="Alert Target Name (e.g., SOC Slack / SIEM)" required />
+            <input id="whUrlInput" type="url" placeholder="https://hooks.example.com/policyguard" required />
+            <input id="whThresholdInput" type="number" min="0" max="100" value="70" title="Risk Threshold (0-100)" />
+            <button id="createWebhookBtn" class="btn btn-primary btn-sm" type="submit">Add Webhook</button>
+          </form>
+
+          <div id="webhookSecretBanner" class="secret-banner hidden">
+            <div>
+              <strong>Save your HMAC-SHA256 Signing Secret (shown once):</strong>
+              <code id="webhookSecretValue" class="mono-code"></code>
+            </div>
+            <button id="copyWhSecretBtn" class="btn btn-secondary btn-xs" type="button">Copy Secret</button>
+          </div>
+
+          <div class="security-grid" style="margin-top: 14px;">
+            <div>
+              <h4 style="margin:0 0 8px;">Configured Endpoints</h4>
+              <div id="webhooksList" class="defense-list"></div>
+            </div>
+            <div>
+              <h4 style="margin:0 0 8px;">Recent Webhook Deliveries</h4>
+              <div id="webhookDeliveriesList" class="defense-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="glass-panel" style="margin-top: 20px;">
+          <div class="panel-header-row">
+            <div>
+              <h2>Security Audit Trail</h2>
+              <p class="muted">Recent authentication, ingestion, webhook, export, and right-to-be-forgotten purge events.</p>
+            </div>
+            <div class="doc-actions">
+              <button id="exportAuditPdfBtn" class="btn btn-primary btn-xs" type="button">Export Audit PDF</button>
+              <button id="refreshSecurityBtn" class="btn btn-secondary btn-xs" type="button">Refresh Logs</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table class="audit-table">
