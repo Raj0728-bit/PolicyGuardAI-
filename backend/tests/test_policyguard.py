@@ -573,3 +573,28 @@ def test_prompt_injection_sast_and_self_heal():
     assert report["root_cause_category"] in {"DATABASE_CONNECTION_ERROR", "HEALTH_CHECK_OR_DAST_FAILURE"}
     assert (inc_dir / "incident_report.json").is_file()
     assert (inc_dir / "incident_report.md").is_file()
+
+    # Verify Fly.io production first-boot key bootstrapping fallback
+    import app.security as sec_mod
+    key_file = Path(_TEST_DIR) / "runtime_keys.json"
+    orig_env = (sec_mod.ENVIRONMENT, os.getenv("JWT_SECRET_KEY"), os.getenv("AES_ENCRYPTION_KEY"), os.getenv("RUNTIME_KEY_FILE"))
+    try:
+        sec_mod.ENVIRONMENT = "production"
+        os.environ.pop("JWT_SECRET_KEY", None)
+        os.environ.pop("AES_ENCRYPTION_KEY", None)
+        os.environ["RUNTIME_KEY_FILE"] = str(key_file)
+        jwt_k, aes_k = sec_mod._load_or_bootstrap_keys()
+        assert len(jwt_k) >= 32 and len(aes_k) == 32
+        assert key_file.is_file()
+        jwt_k2, aes_k2 = sec_mod._load_or_bootstrap_keys()
+        assert jwt_k == jwt_k2 and aes_k == aes_k2
+    finally:
+        sec_mod.ENVIRONMENT = orig_env[0]
+        if orig_env[1] is not None:
+            os.environ["JWT_SECRET_KEY"] = orig_env[1]
+        if orig_env[2] is not None:
+            os.environ["AES_ENCRYPTION_KEY"] = orig_env[2]
+        if orig_env[3] is not None:
+            os.environ["RUNTIME_KEY_FILE"] = orig_env[3]
+        else:
+            os.environ.pop("RUNTIME_KEY_FILE", None)

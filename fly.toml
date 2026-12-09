@@ -30,9 +30,16 @@ primary_region = "iad"
 [[http_service.checks]]
   interval = "30s"
   timeout = "5s"
-  grace_period = "20s"
+  grace_period = "30s"
   method = "GET"
   path = "/api/v1/health"
+
+# Optional persistent volume for SQLite + ChromaDB across redeploys:
+# Run: fly volumes create policyguard_data --size 1 --region iad
+# Then uncomment below:
+# [mounts]
+#   source = "policyguard_data"
+#   destination = "/app/data"
 
 # 1 GB RAM prevents OOM during ChromaDB / ONNXRuntime / PyMuPDF initialization
 [[vm]]

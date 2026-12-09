@@ -1,8 +1,11 @@
 import os
 import re
+import json
 import uuid
 import base64
 import hashlib
+import secrets
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import bcrypt
 import jwt
@@ -17,26 +20,60 @@ from app.database import get_db, User, RevokedToken
 load_dotenv()
 
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development").lower()
-JWT_SECRET = os.getenv("JWT_SECRET_KEY", "")
-if not JWT_SECRET or JWT_SECRET.startswith("replace_with"):
-    if ENVIRONMENT == "production":
-        raise RuntimeError("JWT_SECRET_KEY must be set to a strong secret in production.")
-    JWT_SECRET = hashlib.sha256(b"policyguard-local-dev-jwt-secret").hexdigest()
+REQUIRE_EXPLICIT_SECRETS = os.getenv("REQUIRE_EXPLICIT_SECRETS", "false").lower() == "true"
 
+
+def _load_or_bootstrap_keys() -> tuple[str, bytes]:
+    jwt_env = os.getenv("JWT_SECRET_KEY", "").strip()
+    aes_env = os.getenv("AES_ENCRYPTION_KEY", "").strip()
+    has_jwt = bool(jwt_env) and not jwt_env.startswith("replace_with")
+    has_aes = bool(aes_env) and not aes_env.startswith("replace_with")
+
+    if has_jwt and has_aes:
+        aes_bytes = base64.b64decode(aes_env)
+        if len(aes_bytes) != 32:
+            raise RuntimeError("AES_ENCRYPTION_KEY must decode to exactly 32 bytes (256 bits).")
+        return jwt_env, aes_bytes
+
+    if ENVIRONMENT == "production" and REQUIRE_EXPLICIT_SECRETS:
+        raise RuntimeError("JWT_SECRET_KEY and AES_ENCRYPTION_KEY must be explicitly set.")
+
+    if ENVIRONMENT == "production":
+        key_file = Path(os.getenv("RUNTIME_KEY_FILE", "/app/data/.policyguard_keys.json"))
+        key_file.parent.mkdir(parents=True, exist_ok=True)
+        if key_file.is_file():
+            stored = json.loads(key_file.read_text(encoding="utf-8"))
+            jwt_val = jwt_env if has_jwt else stored["jwt_secret"]
+            aes_val = base64.b64decode(aes_env) if has_aes else base64.b64decode(stored["aes_key_b64"])
+            return jwt_val, aes_val
+
+        jwt_val = jwt_env if has_jwt else secrets.token_hex(32)
+        aes_val = base64.b64decode(aes_env) if has_aes else AESGCM.generate_key(bit_length=256)
+        key_file.write_text(
+            json.dumps({"jwt_secret": jwt_val, "aes_key_b64": base64.b64encode(aes_val).decode("utf-8")}),
+            encoding="utf-8",
+        )
+        try:
+            os.chmod(key_file, 0o600)
+        except OSError:
+            pass
+        return jwt_val, aes_val
+
+    jwt_val = jwt_env if has_jwt else hashlib.sha256(b"policyguard-local-dev-jwt-secret").hexdigest()
+    aes_val = (
+        base64.b64decode(aes_env)
+        if has_aes
+        else hashlib.sha256(b"policyguard-local-dev-aes-256-key").digest()
+    )
+    if len(aes_val) != 32:
+        raise RuntimeError("AES_ENCRYPTION_KEY must decode to exactly 32 bytes (256 bits).")
+    return jwt_val, aes_val
+
+
+JWT_SECRET, AES_KEY = _load_or_bootstrap_keys()
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "120"))
 REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
-
-_raw_key = os.getenv("AES_ENCRYPTION_KEY", "")
-if _raw_key and not _raw_key.startswith("replace_with"):
-    AES_KEY = base64.b64decode(_raw_key)
-    if len(AES_KEY) != 32:
-        raise RuntimeError("AES_ENCRYPTION_KEY must decode to exactly 32 bytes (256 bits).")
-else:
-    if ENVIRONMENT == "production":
-        raise RuntimeError("AES_ENCRYPTION_KEY must be set in production.")
-    # Deterministic 256-bit dev fallback so local restarts can decrypt dev records
-    AES_KEY = hashlib.sha256(b"policyguard-local-dev-aes-256-key").digest()
 
 aesgcm = AESGCM(AES_KEY)
 bearer_scheme = HTTPBearer()

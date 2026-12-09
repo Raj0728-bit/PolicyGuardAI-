@@ -110,7 +110,11 @@ _ANOMALY_TRACKER: dict[str, deque[float]] = defaultdict(deque)
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
-    if FORCE_HTTPS and request.headers.get("x-forwarded-proto", "").lower() == "http":
+    if (
+        FORCE_HTTPS
+        and request.url.path not in {"/health", "/api/v1/health"}
+        and request.headers.get("x-forwarded-proto", "").lower() == "http"
+    ):
         return JSONResponse(status_code=403, content={"detail": "HTTPS is required in production."})
 
     ip = get_remote_address(request) or "unknown"
