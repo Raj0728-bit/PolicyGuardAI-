@@ -1,48 +1,44 @@
-# Fly.io Production Deployment Configuration for PolicyGuard AI
-app = "policyguard-ai"
-primary_region = "lhr"
+# fly.toml app configuration file generated for policyguard-ai on 2026-12-09T13:50:14Z
+#
+# See https://docs.fly.io/reference/configuration for information about how to use this file.
+#
+
+app = 'policyguard-ai'
+primary_region = 'lhr'
 
 [build]
-  dockerfile = "Dockerfile"
+  dockerfile = 'Dockerfile'
 
 [env]
-  ENVIRONMENT = "production"
-  PORT = "8000"
-  DATABASE_URL = "sqlite:////app/data/policyguard.db"
-  CHROMA_STORE_PATH = "/app/data/chroma_store"
-  ALLOWED_ORIGINS = "https://policyguard-ai.fly.dev,https://policyguardai.fly.dev"
-  FORCE_HTTPS = "true"
-  MAX_FILE_MB = "15"
+  ALLOWED_ORIGINS = 'https://policyguard-ai.fly.dev,https://policyguardai.fly.dev'
+  CHROMA_STORE_PATH = '/app/data/chroma_store'
+  DATABASE_URL = 'sqlite:////app/data/policyguard.db'
+  ENVIRONMENT = 'production'
+  FORCE_HTTPS = 'true'
+  MAX_FILE_MB = '15'
+  PORT = '8000'
 
 [http_service]
   internal_port = 8000
   force_https = true
-  auto_stop_machines = "stop"
+  auto_stop_machines = 'stop'
   auto_start_machines = true
   min_machines_running = 1
-  processes = ["app"]
+  processes = ['app']
 
   [http_service.concurrency]
-    type = "connections"
+    type = 'connections'
     hard_limit = 100
     soft_limit = 80
 
-[[http_service.checks]]
-  interval = "30s"
-  timeout = "5s"
-  grace_period = "30s"
-  method = "GET"
-  path = "/api/v1/health"
+  [[http_service.checks]]
+    interval = '30s'
+    timeout = '5s'
+    grace_period = '30s'
+    method = 'GET'
+    path = '/api/v1/health'
 
-# Optional persistent volume for SQLite + ChromaDB across redeploys:
-# Run: fly volumes create policyguard_data --size 1 --region iad
-# Then uncomment below:
-# [mounts]
-#   source = "policyguard_data"
-#   destination = "/app/data"
-
-# 1 GB RAM prevents OOM during ChromaDB / ONNXRuntime / PyMuPDF initialization
 [[vm]]
-  memory = "1gb"
-  cpu_kind = "shared"
+  memory = '1gb'
+  cpu_kind = 'shared'
   cpus = 1
