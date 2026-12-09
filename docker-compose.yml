@@ -1,0 +1,33 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: policyguard-backend
+    env_file:
+      - ./backend/.env
+    environment:
+      - ENVIRONMENT=production
+      - DATABASE_URL=sqlite:////app/data/policyguard.db
+      - CHROMA_STORE_PATH=/app/data/chroma_store
+      - ALLOWED_ORIGINS=http://localhost:5500,http://127.0.0.1:5500,http://localhost:8080
+    volumes:
+      - policyguard_data:/app/data
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  web:
+    image: nginx:alpine
+    container_name: policyguard-web
+    ports:
+      - "5500:80"
+    volumes:
+      - ./web-app:/usr/share/nginx/html:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  policyguard_data:

@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>PolicyGuard AI</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="pg-header">
+    <div class="pg-brand">
+      <img src="icons/icon48.png" alt="PolicyGuard AI" class="pg-logo-img" />
+      <div>
+        <h1>PolicyGuard AI</h1>
+        <span>AES-256 + PII Scrubbed</span>
+      </div>
+    </div>
+    <button id="toggleAuthBtn" class="icon-btn" type="button" title="Account / Token Settings">&#9881;</button>
+  </header>
+
+  <section id="authPanel" class="panel hidden">
+    <div class="tabs">
+      <button id="tabToken" class="tab active" type="button">JWT Token</button>
+      <button id="tabCreds" class="tab" type="button">Sign In</button>
+    </div>
+
+    <div id="tokenPane">
+      <input id="tokenInput" type="password" placeholder="Paste JWT Access Token from Dashboard" />
+      <button id="saveTokenBtn" class="btn btn-secondary" type="button">Save Token</button>
+    </div>
+
+    <div id="credsPane" class="hidden">
+      <input id="emailInput" type="email" placeholder="Email address" />
+      <input id="passwordInput" type="password" placeholder="Password" />
+      <button id="loginBtn" class="btn btn-secondary" type="button">Sign In &amp; Connect</button>
+    </div>
+
+    <input id="apiBaseInput" type="url" value="http://127.0.0.1:8000/api/v1" />
+    <div id="authStatus" class="status-note"></div>
+  </section>
+
+  <section class="actions">
+    <button id="scanBtn" class="btn btn-primary" type="button">Scan Active Page Policy</button>
+  </section>
+
+  <section id="loadingCard" class="card hidden">
+    <div class="spinner-row">
+      <span class="spinner"></span>
+      <span>Redacting PII &amp; analyzing clauses...</span>
+    </div>
+  </section>
+
+  <section id="errorCard" class="card error-card hidden"></section>
+
+  <section id="resultCard" class="card hidden">
+    <div class="result-top">
+      <div>
+        <div id="categoryPill" class="pill pill-info">Category</div>
+        <div id="piiNote" class="muted">0 PII scrubbed</div>
+      </div>
+      <div class="score-box">
+        <strong id="riskScore">0</strong>
+        <span>/100</span>
+      </div>
+    </div>
+
+    <div class="bar-track"><div id="riskBar" class="bar-fill"></div></div>
+    <p id="summaryText" class="summary"></p>
+
+    <div class="section-head">
+      <strong>Red Flags</strong>
+      <div style="display:flex;gap:4px;">
+        <button id="copyExtBriefBtn" class="mini-btn" type="button">Copy Brief</button>
+        <button id="highlightBtn" class="mini-btn hidden" type="button">Highlight on Page</button>
+      </div>
+    </div>
+    <ul id="flagsList" class="flags"></ul>
+
+    <div id="policyLinksWrap" class="policy-links hidden"></div>
+
+    <div class="qa-box">
+      <input id="qaInput" type="text" placeholder="Ask about this page's policy..." />
+      <button id="qaBtn" class="btn btn-secondary" type="button">Ask</button>
+    </div>
+    <div id="qaAnswer" class="qa-answer hidden"></div>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>

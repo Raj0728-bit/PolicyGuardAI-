@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "PolicyGuard AI",
+  "version": "3.0.0",
+  "description": "Zero-trust AI policy scanner v3.0: PII-redacted risk scoring, red-flag highlighting, and citation-backed Q&A on any webpage.",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "host_permissions": [
+    "http://127.0.0.1:8000/*",
+    "http://localhost:8000/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Scan Page with PolicyGuard AI",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

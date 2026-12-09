@@ -1,0 +1,114 @@
+import os
+import uuid
+from datetime import datetime, timezone
+from sqlalchemy import (
+    create_engine,
+    Column,
+    String,
+    Text,
+    Integer,
+    DateTime,
+    ForeignKey,
+    Boolean,
+)
+from sqlalchemy.orm import declarative_base, sessionmaker
+from dotenv import load_dotenv
+
+load_dotenv()
+
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./policyguard.db")
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+
+engine = create_engine(DATABASE_URL, connect_args=connect_args)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    email = Column(String, unique=True, index=True, nullable=False)
+    full_name = Column(String, default="")
+    password_hash = Column(String, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False)
+    token_version = Column(Integer, default=1, nullable=False)
+    failed_login_attempts = Column(Integer, default=0, nullable=False)
+    locked_until = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class PolicyDocument(Base):
+    __tablename__ = "policy_documents"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String, ForeignKey("users.id"), index=True, nullable=False)
+    filename = Column(String, nullable=False)
+    file_type = Column(String, nullable=False)
+    file_size_bytes = Column(Integer, default=0, nullable=False)
+    sha256_hash = Column(String, default="", nullable=False)
+    word_count = Column(Integer, default=0, nullable=False)
+    page_count = Column(Integer, default=1, nullable=False)
+    category = Column(String, default="Uncategorized", nullable=False)
+    risk_score = Column(Integer, default=0, nullable=False)
+    risk_level = Column(String, default="Low", nullable=False)
+    analysis_mode = Column(String, default="gemini", nullable=False)
+    pii_redacted_count = Column(Integer, default=0, nullable=False)
+    pii_breakdown_json = Column(Text, default="{}", nullable=False)
+    encrypted_text = Column(Text, nullable=False)
+    encrypted_analysis_json = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class QAHistory(Base):
+    __tablename__ = "qa_history"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String, ForeignKey("users.id"), index=True, nullable=False)
+    doc_id = Column(String, ForeignKey("policy_documents.id"), index=True, nullable=False)
+    encrypted_question = Column(Text, nullable=False)
+    encrypted_answer = Column(Text, nullable=False)
+    citations_json = Column(Text, default="[]", nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class RevokedToken(Base):
+    __tablename__ = "revoked_tokens"
+
+    jti = Column(String, primary_key=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    revoked_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class SecurityAuditLog(Base):
+    __tablename__ = "security_audit_logs"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String, index=True, nullable=True)
+    event_type = Column(String, index=True, nullable=False)
+    ip_address = Column(String, default="unknown", nullable=False)
+    status = Column(String, default="success", nullable=False)
+    detail = Column(String, default="", nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+def init_db():
+    Base.metadata.create_all(bind=engine)
+
+
+def purge_expired_revoked_tokens(db):
+    now = utcnow()
+    db.query(RevokedToken).filter(RevokedToken.expires_at < now).delete()
+    db.commit()
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()

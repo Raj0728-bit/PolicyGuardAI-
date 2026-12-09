@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PolicyGuard AI — Zero-Trust Policy Intelligence v3.0</title>
+  <link rel="icon" type="image/png" href="icon.png" />
+  <link rel="apple-touch-icon" href="icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+  <div class="grid-overlay" aria-hidden="true"></div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <!-- Custom Confirm Modal -->
+  <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div class="modal-card glass-panel">
+      <h3 id="confirmTitle">Confirm Action</h3>
+      <p id="confirmMessage" class="muted"></p>
+      <div class="modal-actions">
+        <button id="confirmCancelBtn" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+        <button id="confirmOkBtn" class="btn btn-danger btn-sm" type="button">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Account & Password Modal -->
+  <div id="accountModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
+    <div class="modal-card glass-panel">
+      <div class="panel-header-row" style="margin-bottom: 12px;">
+        <div>
+          <h3 id="accountModalTitle" style="margin:0;">Account &amp; Vault Security</h3>
+          <span id="accountModalEmail" class="muted"></span>
+        </div>
+        <button id="closeAccountModalBtn" class="btn btn-ghost btn-xs" type="button">Close</button>
+      </div>
+
+      <form id="changePwForm" class="auth-form">
+        <div class="field-group">
+          <label for="currentPwInput">Current Password</label>
+          <input id="currentPwInput" type="password" required autocomplete="current-password" />
+        </div>
+        <div class="field-group">
+          <label for="newPwInput">New Password (min 8 chars, letters + numbers)</label>
+          <input id="newPwInput" type="password" required autocomplete="new-password" />
+        </div>
+        <p id="pwChangeStatus" class="error-banner hidden"></p>
+        <button id="changePwSubmitBtn" class="btn btn-primary btn-sm" type="submit">Update Password &amp; Rotate Sessions</button>
+      </form>
+
+      <div class="modal-divider"></div>
+      <div class="modal-actions" style="justify-content: space-between;">
+        <button id="exportAllVaultBtn" class="btn btn-secondary btn-sm" type="button">Export Full GDPR Backup (JSON)</button>
+        <button id="modalLogoutAllBtn" class="btn btn-danger btn-sm" type="button">Revoke All Sessions</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Command Palette (Ctrl+K) -->
+  <div id="cmdPalette" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
+    <div class="modal-card glass-panel cmd-card">
+      <input id="cmdSearchInput" type="search" placeholder="Type a command or policy name... (Esc to close)" autocomplete="off" />
+      <div id="cmdResults" class="cmd-results"></div>
+    </div>
+  </div>
+
+  <!-- Auth View -->
+  <main id="authView" class="auth-shell">
+    <section class="auth-showcase">
+      <div class="brand-row">
+        <div class="brand-logo">
+          <img src="icon.png" alt="PolicyGuard AI" class="brand-icon-img" />
+        </div>
+        <div>
+          <span class="brand-name">PolicyGuard AI</span>
+          <span class="brand-tag">v3.0 Zero-Trust Intelligence</span>
+        </div>
+      </div>
+
+      <div class="hero-kicker">CRYPTOGRAPHICALLY ISOLATED POLICY STUDIO</div>
+      <h1 class="hero-title">Decode every contract.<br /><span class="gradient-text">Expose every hidden clause.</span></h1>
+      <p class="hero-subtitle">
+        Upload policies, scan live webpages, or paste legal text. Sensitive PII is redacted pre-LLM, clauses are mapped onto a 5-axis Risk Radar, and every record is sealed with tenant-bound AES-256-GCM encryption.
+      </p>
+
+      <div class="feature-pillars">
+        <div class="pillar-card">
+          <span class="pillar-dot cyan"></span>
+          <div>
+            <strong>AES-256-GCM + Tenant AAD</strong>
+            <p>Every policy text, insight, and Q&amp;A record is encrypted at rest and cryptographically bound to your user ID.</p>
+          </div>
+        </div>
+        <div class="pillar-card">
+          <span class="pillar-dot emerald"></span>
+          <div>
+            <strong>Pre-LLM PII &amp; Secret Scrubbing</strong>
+            <p>Emails, phones, SSNs, Luhn-verified cards, IBANs, and API keys are masked before leaving your server.</p>
+          </div>
+        </div>
+        <div class="pillar-card">
+          <span class="pillar-dot violet"></span>
+          <div>
+            <strong>19 Formats + 5-Axis Risk Radar</strong>
+            <p>Parse PDF (with OCR), DOCX, XLSX, PPTX, HTML, JSON, XML, and images with citation-backed RAG Q&amp;A.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="auth-card-wrap">
+      <div class="auth-card glass-panel">
+        <div class="auth-tabs" role="tablist">
+          <button id="tabLogin" class="auth-tab active" type="button" data-mode="login">Sign In</button>
+          <button id="tabRegister" class="auth-tab" type="button" data-mode="register">Create Account</button>
+        </div>
+
+        <form id="authForm" class="auth-form">
+          <div id="fullNameGroup" class="field-group hidden">
+            <label for="fullNameInput">Full Name (Optional)</label>
+            <input id="fullNameInput" type="text" placeholder="Alex Rivera" autocomplete="name" />
+          </div>
+
+          <div class="field-group">
+            <label for="emailInput">Work or Personal Email</label>
+            <input id="emailInput" type="email" placeholder="alex@company.com" required autocomplete="email" />
+          </div>
+
+          <div class="field-group">
+            <label for="passwordInput">Password</label>
+            <input id="passwordInput" type="password" placeholder="Minimum 8 chars (letters + numbers)" required autocomplete="current-password" />
+            <div id="pwStrengthWrap" class="pw-strength hidden">
+              <div class="pw-bar"><div id="pwBarFill" class="pw-bar-fill"></div></div>
+              <span id="pwStrengthText" class="pw-text">Strength: —</span>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="apiUrlInput">Backend API Endpoint</label>
+            <input id="apiUrlInput" type="url" value="http://127.0.0.1:8000/api/v1" />
+          </div>
+
+          <p id="authError" class="error-banner hidden"></p>
+
+          <button id="authSubmitBtn" class="btn btn-primary btn-full" type="submit">
+            Sign In to Secure Console
+          </button>
+        </form>
+
+        <div class="auth-footer-note">
+          <span>Bcrypt 12-round hashing</span>
+          <span>•</span>
+          <span>HS256 JWT + Refresh Rotation</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- App Shell -->
+  <div id="appShell" class="app-shell hidden">
+    <div id="drawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+    <!-- Sidebar -->
+    <aside id="appSidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-row compact">
+          <div class="brand-logo sm">
+            <img src="icon.png" alt="PolicyGuard AI" class="brand-icon-img" />
+          </div>
+          <div>
+            <div class="brand-name">PolicyGuard AI</div>
+            <div class="brand-sub">v3.0 Zero-Trust</div>
+          </div>
+        </div>
+        <button id="closeDrawerBtn" class="btn btn-ghost btn-xs mobile-only" type="button" aria-label="Close Menu">Close</button>
+      </div>
+
+      <nav class="nav-menu" aria-label="Primary Navigation">
+        <button class="nav-item active" data-view="analyzer" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+          <span>Policy Analyzer</span>
+        </button>
+        <button class="nav-item" data-view="compare" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="8" height="16" rx="1"/><rect x="13" y="4" width="8" height="16" rx="1"/></svg>
+          <span>Policy Compare</span>
+        </button>
+        <button class="nav-item" data-view="security" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span>Security &amp; Audit</span>
+        </button>
+      </nav>
+
+      <!-- Document Vault List -->
+      <div class="vault-section">
+        <div class="vault-header">
+          <span>Encrypted Vault</span>
+          <span id="vaultCount" class="pill-count">0</span>
+        </div>
+
+        <div class="vault-filters">
+          <input id="vaultSearch" type="search" placeholder="Search title or summary..." />
+          <div class="filter-row">
+            <select id="categoryFilter" aria-label="Category filter">
+              <option value="All">All Categories</option>
+              <option value="Privacy Policy">Privacy Policy</option>
+              <option value="Terms of Service">Terms of Service</option>
+              <option value="HR & Employment">HR &amp; Employment</option>
+              <option value="Compliance & Regulatory">Compliance &amp; Regulatory</option>
+              <option value="Insurance Policy">Insurance Policy</option>
+              <option value="Information Security">Information Security</option>
+              <option value="Financial & Billing">Financial &amp; Billing</option>
+              <option value="Legal & Contracts">Legal &amp; Contracts</option>
+            </select>
+            <select id="riskFilter" aria-label="Risk level filter">
+              <option value="All">All Risks</option>
+              <option value="High">High</option>
+              <option value="Medium">Medium</option>
+              <option value="Low">Low</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="vaultList" class="vault-list">
+          <div class="vault-empty">No policies encrypted yet. Upload or paste text to begin.</div>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="user-chip" id="openAccountBtn" role="button" tabindex="0" title="Account & Password Settings">
+          <div id="userAvatar" class="avatar">U</div>
+          <div class="user-meta">
+            <div id="userEmailLabel" class="user-email">user@domain.com</div>
+            <div class="user-status">AES-256-GCM • Settings</div>
+          </div>
+        </div>
+        <button id="logoutBtn" class="btn btn-ghost btn-sm" type="button" title="Sign Out">Sign Out</button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-area">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="mobileMenuBtn" class="btn btn-secondary btn-sm mobile-only" type="button" aria-label="Open Navigation and Vault">
+            &#9776; Menu &amp; Vault
+          </button>
+          <span class="status-badge">
+            <span class="pulse-dot"></span>
+            <span id="apiStatusText">API Connected</span>
+          </span>
+          <span id="aiModeBadge" class="mode-badge">AI Engine: Checking...</span>
+        </div>
+        <div class="topbar-actions">
+          <button id="themeToggleBtn" class="btn btn-ghost btn-sm" type="button" title="Toggle Dark / Frost Theme" aria-label="Toggle Theme">
+            &#9788; Frost
+          </button>
+          <button id="cmdPaletteBtn" class="btn btn-ghost btn-sm desktop-only" type="button" title="Quick Command Palette (Ctrl+K)">
+            &#8984;K Quick Jump
+          </button>
+          <button id="accountSettingsTopBtn" class="btn btn-secondary btn-sm" type="button">
+            Account
+          </button>
+          <button id="copyTokenBtn" class="btn btn-secondary btn-sm" type="button">
+            Copy Extension JWT
+          </button>
+        </div>
+      </header>
+
+      <!-- KPI Strip -->
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <span class="kpi-label">Encrypted Policies</span>
+          <strong id="kpiTotalDocs" class="kpi-value">0</strong>
+          <span class="kpi-sub">Tenant-isolated records</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Avg Portfolio Risk</span>
+          <strong id="kpiAvgRisk" class="kpi-value">0<small>/100</small></strong>
+          <span class="kpi-sub">Across analyzed clauses</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">High-Risk Policies</span>
+          <strong id="kpiHighRisk" class="kpi-value danger-text">0</strong>
+          <span class="kpi-sub">Score &ge; 70/100</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">PII Items Scrubbed</span>
+          <strong id="kpiPiiCount" class="kpi-value cyan-text">0</strong>
+          <span class="kpi-sub">Masked pre-LLM</span>
+        </div>
+      </section>
+
+      <!-- VIEW 1: Analyzer & RAG -->
+      <section id="view-analyzer" class="view-section active">
+        <!-- Upload / Text Scan Panel -->
+        <div class="glass-panel intake-panel">
+          <div class="panel-header-row">
+            <div>
+              <h2>Ingest &amp; Analyze Policy</h2>
+              <p class="muted">Zero-trust pipeline across 19 document &amp; OCR formats up to 15 MB.</p>
+            </div>
+            <div class="intake-mode-switch">
+              <button id="modeFileBtn" class="chip-btn active" type="button">File Upload</button>
+              <button id="modeTextBtn" class="chip-btn" type="button">Paste Policy / Text</button>
+            </div>
+          </div>
+
+          <div id="fileIntakePane" class="dropzone" tabindex="0">
+            <input id="fileInput" type="file" hidden />
+            <div class="dropzone-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            </div>
+            <div class="dropzone-copy">
+              <strong>Drop policy file here or <span class="link-accent">browse</span></strong>
+              <span id="selectedFileName" class="muted">PDF (OCR) • DOCX • XLSX • PPTX • HTML • XML • JSON • CSV • MD • PNG/JPG</span>
+            </div>
+            <button id="uploadBtn" class="btn btn-primary" type="button">Analyze Securely</button>
+          </div>
+
+          <div id="textIntakePane" class="text-intake hidden">
+            <div class="template-row">
+              <span class="muted">Quick Demo Presets:</span>
+              <button type="button" class="prompt-chip demo-preset" data-preset="adtech">High-Risk AdTech Privacy</button>
+              <button type="button" class="prompt-chip demo-preset" data-preset="saas">SaaS Auto-Renew Terms</button>
+              <button type="button" class="prompt-chip demo-preset" data-preset="gdpr">Clean GDPR Policy</button>
+            </div>
+            <input id="scanTitleInput" type="text" placeholder="Policy Title (e.g., Acme Cloud Privacy Policy 2026)" />
+            <textarea id="scanTextInput" rows="4" placeholder="Paste Privacy Policy, Terms of Service, or Contract text (min 50 characters)..."></textarea>
+            <div class="text-intake-actions">
+              <span class="muted">PII is redacted automatically before analysis and storage.</span>
+              <button id="scanTextBtn" class="btn btn-primary" type="button">Scan &amp; Encrypt Text</button>
+            </div>
+          </div>
+
+          <!-- Live Zero-Trust Pipeline Indicator -->
+          <div id="pipelineStepper" class="pipeline-stepper" aria-label="Security Pipeline Status">
+            <span class="pipe-step" data-step="1">1. Signature Check</span>
+            <span class="pipe-step" data-step="2">2. Parse &amp; OCR</span>
+            <span class="pipe-step" data-step="3">3. PII Redact</span>
+            <span class="pipe-step" data-step="4">4. AES-256-GCM</span>
+            <span class="pipe-step" data-step="5">5. RAG Index</span>
+          </div>
+        </div>
+
+        <!-- Split Workspace: Insights + Citation Q&A -->
+        <div class="workspace-grid">
+          <!-- Left: Insights -->
+          <div class="glass-panel insights-panel">
+            <div class="panel-header-row">
+              <div>
+                <h2 id="activeDocTitle">Policy Intelligence</h2>
+                <div id="activeDocMeta" class="muted">Select or upload a document to inspect deep risk analysis.</div>
+              </div>
+              <div id="docActionButtons" class="doc-actions hidden">
+                <button id="copySummaryBtn" class="btn btn-secondary btn-xs" type="button">Copy Brief</button>
+                <button id="printPdfBtn" class="btn btn-secondary btn-xs" type="button">Print PDF</button>
+                <button id="exportMdBtn" class="btn btn-secondary btn-xs" type="button">MD</button>
+                <button id="exportJsonBtn" class="btn btn-secondary btn-xs" type="button">JSON</button>
+                <button id="deleteDocBtn" class="btn btn-danger btn-xs" type="button">Purge</button>
+              </div>
+            </div>
+
+            <div id="insightsEmpty" class="empty-state">
+              <div class="empty-icon">&#128737;</div>
+              <h3>No Active Document Selected</h3>
+              <p>Upload a policy file or paste text above (try a Quick Demo Preset). PolicyGuard AI maps clauses onto a 5-axis Risk Radar, scrubs PII, and indexes chunks for citation-backed Q&amp;A.</p>
+            </div>
+
+            <div id="insightsContent" class="hidden">
+              <!-- Risk Gauge + Radar + Metadata -->
+              <div class="risk-hero">
+                <div class="gauge-wrap">
+                  <svg class="risk-gauge" viewBox="0 0 120 120">
+                    <circle class="gauge-track" cx="60" cy="60" r="50" />
+                    <circle id="gaugeProgress" class="gauge-fill" cx="60" cy="60" r="50" />
+                  </svg>
+                  <div class="gauge-center">
+                    <span id="gaugeScore">0</span>
+                    <small>RISK</small>
+                  </div>
+                </div>
+                <div class="risk-hero-details">
+                  <div class="badge-row">
+                    <span id="docCategoryBadge" class="pill pill-info">Category</span>
+                    <span id="docRiskBadge" class="pill pill-low">Low Risk</span>
+                    <span id="docModeBadge" class="pill pill-neutral">gemini</span>
+                  </div>
+                  <p id="docSummary" class="exec-summary"></p>
+                  <div id="complianceTags" class="tag-list"></div>
+                </div>
+              </div>
+
+              <!-- 5-Axis Risk Radar -->
+              <div id="riskRadarCard" class="radar-card">
+                <div class="radar-svg-wrap" id="riskRadarSvg"></div>
+                <div class="radar-bars" id="riskRadarBars"></div>
+              </div>
+
+              <!-- Sub-tabs inside insights -->
+              <div class="subtabs">
+                <button class="subtab active" data-subtab="flags" type="button">Red Flags &amp; Clauses</button>
+                <button class="subtab" data-subtab="obligations" type="button">Obligations &amp; Deadlines</button>
+                <button class="subtab" data-subtab="privacy" type="button">PII &amp; Data Sharing</button>
+                <button class="subtab" data-subtab="preview" type="button">Masked Text Preview</button>
+              </div>
+
+              <div id="subtab-flags" class="subtab-pane active">
+                <div class="severity-filter-row" id="flagFilterRow">
+                  <button type="button" class="sev-chip active" data-sev="All">All</button>
+                  <button type="button" class="sev-chip" data-sev="High">High</button>
+                  <button type="button" class="sev-chip" data-sev="Medium">Medium</button>
+                  <button type="button" class="sev-chip" data-sev="Low">Low</button>
+                </div>
+                <div id="redFlagsList" class="flags-list"></div>
+              </div>
+
+              <div id="subtab-obligations" class="subtab-pane">
+                <h4>Key User Obligations</h4>
+                <ul id="obligationsList" class="styled-list"></ul>
+                <h4>Important Deadlines &amp; Notice Windows</h4>
+                <ul id="deadlinesList" class="styled-list"></ul>
+              </div>
+
+              <div id="subtab-privacy" class="subtab-pane">
+                <div class="info-box">
+                  <h4>Data Sharing Practices</h4>
+                  <p id="dataSharingText"></p>
+                </div>
+                <div class="info-box">
+                  <h4>PII Scrubbed Before LLM Analysis</h4>
+                  <div id="piiBreakdownGrid" class="pii-grid"></div>
+                </div>
+                <div class="info-box">
+                  <h4>Cryptographic Fingerprint</h4>
+                  <code id="docSha256" class="mono-code"></code>
+                </div>
+              </div>
+
+              <div id="subtab-preview" class="subtab-pane">
+                <pre id="maskedTextPreview" class="code-preview"></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Citation RAG Q&A -->
+          <div class="glass-panel qa-panel">
+            <div class="panel-header-row">
+              <div>
+                <h2>Citation-Backed Policy Q&amp;A</h2>
+                <p class="muted">Tenant-isolated ChromaDB vector retrieval with encrypted Q&amp;A history.</p>
+              </div>
+            </div>
+
+            <div id="suggestedPrompts" class="suggested-prompts hidden"></div>
+
+            <div id="chatLog" class="chat-log">
+              <div class="chat-placeholder">
+                Select an analyzed policy to ask questions about hidden fees, arbitration, data selling, or cancellation rules.
+              </div>
+            </div>
+
+            <form id="qaForm" class="qa-form">
+              <input id="qaInput" type="text" placeholder="Ask a question about this policy..." disabled />
+              <button id="qaSubmitBtn" class="btn btn-primary" type="submit" disabled>Ask AI</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: Policy Compare -->
+      <section id="view-compare" class="view-section">
+        <div class="glass-panel">
+          <div class="panel-header-row">
+            <div>
+              <h2>Side-by-Side Policy Comparison</h2>
+              <p class="muted">Compare any two encrypted policies in your vault across privacy, user rights, liability, and billing terms.</p>
+            </div>
+          </div>
+
+          <div class="compare-controls">
+            <div class="field-group">
+              <label for="compareDocA">Policy A</label>
+              <select id="compareDocA"></select>
+            </div>
+            <div class="vs-badge">VS</div>
+            <div class="field-group">
+              <label for="compareDocB">Policy B</label>
+              <select id="compareDocB"></select>
+            </div>
+            <button id="runCompareBtn" class="btn btn-primary" type="button">Compare Policies</button>
+          </div>
+
+          <div id="compareResult" class="compare-result hidden"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: Security & Audit Center -->
+      <section id="view-security" class="view-section">
+        <div class="security-grid">
+          <div class="glass-panel">
+            <div class="panel-header-row">
+              <div>
+                <h2>Five Defense Layers</h2>
+                <p class="muted">Live cryptographic &amp; isolation controls enforced on every request.</p>
+              </div>
+              <button id="logoutAllBtn" class="btn btn-danger btn-xs" type="button">Revoke All Sessions</button>
+            </div>
+            <div id="defenseLayersList" class="defense-list"></div>
+          </div>
+
+          <div class="glass-panel">
+            <h2>PII &amp; Category Telemetry</h2>
+            <div id="securityCharts" class="telemetry-wrap"></div>
+          </div>
+        </div>
+
+        <div class="glass-panel" style="margin-top: 20px;">
+          <div class="panel-header-row">
+            <div>
+              <h2>Security Audit Trail</h2>
+              <p class="muted">Recent authentication, ingestion, export, and right-to-be-forgotten purge events.</p>
+            </div>
+            <button id="refreshSecurityBtn" class="btn btn-secondary btn-xs" type="button">Refresh Logs</button>
+          </div>
+          <div class="table-wrap">
+            <table class="audit-table">
+              <thead>
+                <tr>
+                  <th>Event</th>
+                  <th>Status</th>
+                  <th>Detail</th>
+                  <th>IP</th>
+                  <th>Timestamp</th>
+                </tr>
+              </thead>
+              <tbody id="auditTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

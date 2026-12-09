@@ -1,0 +1,942 @@
+import os
+import json
+import hashlib
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, Request, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse, JSONResponse, Response, FileResponse
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import text as sql_text
+from sqlalchemy.orm import Session
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+
+from app.database import (
+    init_db,
+    get_db,
+    purge_expired_revoked_tokens,
+    User,
+    PolicyDocument,
+    QAHistory,
+    RevokedToken,
+    SecurityAuditLog,
+)
+from app.security import (
+    hash_password,
+    verify_password,
+    validate_password_strength,
+    create_access_token,
+    create_refresh_token,
+    decode_jwt_token,
+    get_current_user,
+    encrypt_text,
+    decrypt_text,
+    redact_pii,
+    sanitize_filename,
+)
+from app.parser import extract_document_data, SUPPORTED_EXTENSIONS
+from app.ai_engine import (
+    index_document_chunks,
+    delete_document_chunks,
+    analyze_policy_text,
+    answer_policy_question,
+    compare_two_policies,
+    _get_gemini_client,
+)
+
+MAX_FILE_BYTES = int(os.getenv("MAX_FILE_MB", "15")) * 1024 * 1024
+MAX_JSON_BYTES = 2 * 1024 * 1024
+MAX_FAILED_LOGINS = 5
+LOCKOUT_MINUTES = 15
+
+init_db()
+limiter = Limiter(key_func=get_remote_address)
+app = FastAPI(
+    title="PolicyGuard AI Secure API",
+    version="3.0.0",
+    description="Zero-trust policy intelligence API with AES-256-GCM AAD encryption, PII redaction, and RAG Q&A.",
+)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_request: Request, _exc: Exception):
+    return JSONResponse(status_code=500, content={"detail": "Internal server error."})
+
+raw_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost:5500,http://127.0.0.1:5500,http://localhost:3000,http://127.0.0.1:3000",
+)
+origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_origin_regex=r"^chrome-extension://.*$",
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    content_length = request.headers.get("content-length")
+    content_type = request.headers.get("content-type", "")
+    if (
+        content_length
+        and content_length.isdigit()
+        and int(content_length) > MAX_JSON_BYTES
+        and "multipart/form-data" not in content_type.lower()
+    ):
+        return JSONResponse(status_code=413, content={"detail": "Request payload exceeds 2 MB limit."})
+
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    return response
+
+
+def _log_audit(
+    db: Session,
+    event_type: str,
+    request: Request,
+    user_id: Optional[str] = None,
+    status: str = "success",
+    detail: str = "",
+):
+    ip = get_remote_address(request) if request else "unknown"
+    entry = SecurityAuditLog(
+        user_id=user_id,
+        event_type=event_type,
+        ip_address=ip or "unknown",
+        status=status,
+        detail=detail[:240],
+    )
+    db.add(entry)
+    db.commit()
+
+
+def _decrypt_doc_field(payload: str, user_id: str) -> str:
+    try:
+        return decrypt_text(payload, aad=user_id)
+    except Exception:
+        return decrypt_text(payload)
+
+
+# --- Request Schemas ---
+class AuthRequest(BaseModel):
+    email: EmailStr
+    password: str
+    full_name: str = ""
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: Optional[str] = None
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class RawTextScanRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    text: str = Field(min_length=50, max_length=500000)
+    source_url: Optional[str] = None
+
+
+class QARequest(BaseModel):
+    question: str = Field(min_length=2, max_length=2000)
+
+
+class CompareRequest(BaseModel):
+    doc_id_a: str
+    doc_id_b: str
+
+
+_FAVICON_SVG = (
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' "
+    "stroke='%2338bdf8' stroke-width='2'><path d='M12 2L4 5v6.09c0 5.05 3.41 9.76 "
+    "8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z'/><path d='M9 12l2 2 4-4'/></svg>"
+)
+
+
+def _resolve_web_dir() -> Optional[Path]:
+    for candidate in (
+        Path(__file__).resolve().parents[2] / "web-app",
+        Path(__file__).resolve().parents[1] / "web-app",
+    ):
+        if (candidate / "index.html").is_file():
+            return candidate
+    return None
+
+
+WEB_APP_DIR = _resolve_web_dir()
+
+
+# --- Root, Static Web App, Favicon & Health Endpoints ---
+@app.get("/", include_in_schema=False)
+def root_page():
+    if WEB_APP_DIR:
+        return FileResponse(WEB_APP_DIR / "index.html")
+    return root_info()
+
+
+@app.get("/api/v1/info")
+def root_info():
+    return {
+        "service": "PolicyGuard AI Secure API",
+        "version": "3.0.0",
+        "docs": "/docs",
+        "health": "/api/v1/health",
+    }
+
+
+@app.get("/styles.css", include_in_schema=False)
+def web_styles():
+    if WEB_APP_DIR and (WEB_APP_DIR / "styles.css").is_file():
+        return FileResponse(WEB_APP_DIR / "styles.css", media_type="text/css")
+    raise HTTPException(status_code=404, detail="Not found")
+
+
+@app.get("/app.js", include_in_schema=False)
+def web_script():
+    if WEB_APP_DIR and (WEB_APP_DIR / "app.js").is_file():
+        return FileResponse(WEB_APP_DIR / "app.js", media_type="application/javascript")
+    raise HTTPException(status_code=404, detail="Not found")
+
+
+@app.get("/icon.png", include_in_schema=False)
+def web_icon():
+    if WEB_APP_DIR and (WEB_APP_DIR / "icon.png").is_file():
+        return FileResponse(WEB_APP_DIR / "icon.png", media_type="image/png")
+    raise HTTPException(status_code=404, detail="Not found")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    if WEB_APP_DIR and (WEB_APP_DIR / "icon.png").is_file():
+        return FileResponse(WEB_APP_DIR / "icon.png", media_type="image/png")
+    return Response(content=_FAVICON_SVG, media_type="image/svg+xml")
+
+
+@app.get("/health")
+@app.get("/api/v1/health")
+def health_check(db: Session = Depends(get_db)):
+    db_ok = True
+    try:
+        db.execute(sql_text("SELECT 1"))
+    except Exception:
+        db_ok = False
+
+    return {
+        "status": "healthy" if db_ok else "degraded",
+        "database": "connected" if db_ok else "error",
+        "version": "3.0.0",
+        "ai_mode": "gemini" if _get_gemini_client() else "local_heuristic",
+        "supported_formats": sorted(SUPPORTED_EXTENSIONS),
+        "security_layers": [
+            "AES-256-GCM (AAD Tenant-Bound)",
+            "Pre-LLM Luhn & Pattern PII Redaction",
+            "Strict JWT + ChromaDB Tenant Isolation",
+            "Bcrypt Salted Auth + Brute-Force Lockout",
+            "Rate Limiting + Magic-Byte Upload Verification",
+        ],
+    }
+
+
+# --- Auth Endpoints ---
+@app.post("/api/v1/auth/register")
+@limiter.limit("10/minute")
+def register(request: Request, body: AuthRequest, db: Session = Depends(get_db)):
+    ok, msg = validate_password_strength(body.password)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+
+    normalized_email = body.email.strip().lower()
+    if db.query(User).filter(User.email == normalized_email).first():
+        raise HTTPException(status_code=400, detail="Email already registered.")
+
+    user = User(
+        email=normalized_email,
+        full_name=body.full_name.strip()[:80],
+        password_hash=hash_password(body.password),
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    _log_audit(db, "AUTH_REGISTER", request, user_id=user.id, detail="Account created")
+    access = create_access_token(user.id, user.email, user.token_version)
+    refresh = create_refresh_token(user.id, user.email, user.token_version)
+    return {
+        "access_token": access,
+        "refresh_token": refresh,
+        "token_type": "bearer",
+        "user": {"id": user.id, "email": user.email, "full_name": user.full_name},
+    }
+
+
+@app.post("/api/v1/auth/login")
+@limiter.limit("15/minute")
+def login(request: Request, body: AuthRequest, db: Session = Depends(get_db)):
+    normalized_email = body.email.strip().lower()
+    user = db.query(User).filter(User.email == normalized_email).first()
+
+    if user and user.locked_until:
+        locked_until = user.locked_until
+        if locked_until.tzinfo is None:
+            locked_until = locked_until.replace(tzinfo=timezone.utc)
+        if locked_until > datetime.now(timezone.utc):
+            _log_audit(db, "AUTH_LOCKED", request, user_id=user.id, status="blocked", detail="Account temporarily locked")
+            raise HTTPException(
+                status_code=429,
+                detail="Account temporarily locked due to repeated failed login attempts. Try again later.",
+            )
+        user.locked_until = None
+        user.failed_login_attempts = 0
+        db.commit()
+
+    if not user or not verify_password(body.password, user.password_hash):
+        if user:
+            user.failed_login_attempts += 1
+            if user.failed_login_attempts >= MAX_FAILED_LOGINS:
+                user.locked_until = datetime.now(timezone.utc) + timedelta(minutes=LOCKOUT_MINUTES)
+            db.commit()
+            _log_audit(db, "AUTH_LOGIN_FAILED", request, user_id=user.id, status="failed", detail="Invalid credentials")
+        else:
+            _log_audit(db, "AUTH_LOGIN_FAILED", request, status="failed", detail=f"Unknown email {normalized_email}")
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    user.failed_login_attempts = 0
+    user.locked_until = None
+    db.commit()
+
+    _log_audit(db, "AUTH_LOGIN", request, user_id=user.id, detail="Successful sign-in")
+    access = create_access_token(user.id, user.email, user.token_version)
+    refresh = create_refresh_token(user.id, user.email, user.token_version)
+    return {
+        "access_token": access,
+        "refresh_token": refresh,
+        "token_type": "bearer",
+        "user": {"id": user.id, "email": user.email, "full_name": user.full_name},
+    }
+
+
+@app.post("/api/v1/auth/refresh")
+@limiter.limit("30/minute")
+def refresh_tokens(request: Request, body: RefreshRequest, db: Session = Depends(get_db)):
+    payload = decode_jwt_token(body.refresh_token, expected_type="refresh")
+    jti = payload.get("jti")
+    if jti and db.query(RevokedToken).filter(RevokedToken.jti == jti).first():
+        raise HTTPException(status_code=401, detail="Refresh token already used or revoked.")
+
+    user = db.query(User).filter(User.id == payload["sub"]).first()
+    if not user or not user.is_active or payload.get("tv") != user.token_version:
+        raise HTTPException(status_code=401, detail="Session is no longer valid.")
+
+    if jti:
+        exp_ts = payload.get("exp")
+        exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc) if exp_ts else datetime.now(timezone.utc)
+        db.add(RevokedToken(jti=jti, expires_at=exp_dt))
+        db.commit()
+
+    access = create_access_token(user.id, user.email, user.token_version)
+    refresh = create_refresh_token(user.id, user.email, user.token_version)
+    return {"access_token": access, "refresh_token": refresh, "token_type": "bearer"}
+
+
+@app.post("/api/v1/auth/logout")
+def logout(
+    request: Request,
+    body: Optional[LogoutRequest] = None,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if user.get("jti"):
+        exp_dt = datetime.fromtimestamp(user["exp"], tz=timezone.utc) if user.get("exp") else datetime.now(timezone.utc)
+        if not db.query(RevokedToken).filter(RevokedToken.jti == user["jti"]).first():
+            db.add(RevokedToken(jti=user["jti"], expires_at=exp_dt))
+
+    if body and body.refresh_token:
+        try:
+            rp = decode_jwt_token(body.refresh_token, expected_type="refresh")
+            if rp.get("jti") and not db.query(RevokedToken).filter(RevokedToken.jti == rp["jti"]).first():
+                r_exp = datetime.fromtimestamp(rp["exp"], tz=timezone.utc)
+                db.add(RevokedToken(jti=rp["jti"], expires_at=r_exp))
+        except HTTPException:
+            pass
+
+    db.commit()
+    purge_expired_revoked_tokens(db)
+    _log_audit(db, "AUTH_LOGOUT", request, user_id=user["user_id"], detail="Session token revoked")
+    return {"status": "logged_out"}
+
+
+@app.post("/api/v1/auth/change-password")
+@limiter.limit("10/hour")
+def change_password(
+    request: Request,
+    body: ChangePasswordRequest,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    db_user = db.query(User).filter(User.id == user["user_id"]).first()
+    if not db_user or not verify_password(body.current_password, db_user.password_hash):
+        _log_audit(db, "AUTH_PW_CHANGE_FAILED", request, user_id=user["user_id"], status="failed", detail="Current password mismatch")
+        raise HTTPException(status_code=401, detail="Current password is incorrect.")
+
+    if body.current_password == body.new_password:
+        raise HTTPException(status_code=400, detail="New password must differ from current password.")
+
+    ok, msg = validate_password_strength(body.new_password)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+
+    db_user.password_hash = hash_password(body.new_password)
+    db_user.token_version += 1
+    db.commit()
+    _log_audit(db, "AUTH_PASSWORD_CHANGE", request, user_id=user["user_id"], detail="Password updated & prior sessions revoked")
+
+    access = create_access_token(db_user.id, db_user.email, db_user.token_version)
+    refresh = create_refresh_token(db_user.id, db_user.email, db_user.token_version)
+    return {
+        "status": "password_updated",
+        "access_token": access,
+        "refresh_token": refresh,
+        "token_type": "bearer",
+    }
+
+
+@app.post("/api/v1/auth/logout-all")
+def logout_all_sessions(
+    request: Request,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    db_user = db.query(User).filter(User.id == user["user_id"]).first()
+    if db_user:
+        db_user.token_version += 1
+        db.commit()
+    _log_audit(db, "AUTH_LOGOUT_ALL", request, user_id=user["user_id"], detail="All active sessions invalidated")
+    return {"status": "all_sessions_revoked"}
+
+
+@app.get("/api/v1/auth/me")
+def get_me(user: dict = Depends(get_current_user)):
+    return {
+        "user_id": user["user_id"],
+        "email": user["email"],
+        "full_name": user.get("full_name", ""),
+    }
+
+
+# --- Document Upload & Webpage Scan ---
+@app.post("/api/v1/documents/upload")
+@limiter.limit("25/hour")
+async def upload_document(
+    request: Request,
+    file: UploadFile = File(...),
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    safe_name = sanitize_filename(file.filename)
+    content = await file.read()
+    if len(content) > MAX_FILE_BYTES:
+        raise HTTPException(status_code=413, detail="File exceeds 15 MB limit.")
+
+    try:
+        parsed = extract_document_data(safe_name, content)
+    except ValueError as e:
+        _log_audit(db, "DOC_UPLOAD_REJECTED", request, user_id=user["user_id"], status="rejected", detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e))
+
+    raw_text = parsed["text"]
+    if len(raw_text.strip()) < 30:
+        raise HTTPException(status_code=400, detail="Document contains insufficient readable text.")
+
+    redacted_text, pii_count, pii_breakdown = redact_pii(raw_text)
+    analysis = analyze_policy_text(redacted_text)
+    sha256_hash = hashlib.sha256(content).hexdigest()
+
+    doc = PolicyDocument(
+        user_id=user["user_id"],
+        filename=safe_name,
+        file_type=parsed["ext"],
+        file_size_bytes=len(content),
+        sha256_hash=sha256_hash,
+        word_count=parsed["word_count"],
+        page_count=parsed["page_count"],
+        category=analysis["category"],
+        risk_score=analysis["risk_score"],
+        risk_level=analysis["risk_level"],
+        analysis_mode=analysis.get("analysis_mode", "gemini"),
+        pii_redacted_count=pii_count,
+        pii_breakdown_json=json.dumps(pii_breakdown),
+        encrypted_text=encrypt_text(redacted_text, aad=user["user_id"]),
+        encrypted_analysis_json=encrypt_text(json.dumps(analysis), aad=user["user_id"]),
+    )
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+
+    chunks_indexed = index_document_chunks(user["user_id"], doc.id, redacted_text)
+    _log_audit(
+        db,
+        "DOC_UPLOAD",
+        request,
+        user_id=user["user_id"],
+        detail=f"Uploaded {safe_name} (risk={doc.risk_score}, pii={pii_count})",
+    )
+
+    return {
+        "document_id": doc.id,
+        "filename": doc.filename,
+        "file_type": doc.file_type,
+        "file_size_bytes": doc.file_size_bytes,
+        "sha256_hash": doc.sha256_hash,
+        "word_count": doc.word_count,
+        "page_count": doc.page_count,
+        "pii_redacted": pii_count,
+        "pii_breakdown": pii_breakdown,
+        "chunks_indexed": chunks_indexed,
+        "created_at": doc.created_at.isoformat(),
+        "analysis": analysis,
+    }
+
+
+@app.post("/api/v1/documents/scan-text")
+@limiter.limit("40/hour")
+def scan_webpage_text(
+    request: Request,
+    body: RawTextScanRequest,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Used by the Chrome Extension, Web Paste Scanner, and Mobile Share Sheet."""
+    safe_title = sanitize_filename(body.title)[:120]
+    raw_text = body.text.strip()
+    if len(raw_text) < 50:
+        raise HTTPException(status_code=400, detail="Text too short to analyze (minimum 50 characters).")
+
+    redacted_text, pii_count, pii_breakdown = redact_pii(raw_text)
+    analysis = analyze_policy_text(redacted_text)
+    sha256_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+    word_count = len(raw_text.split())
+
+    doc = PolicyDocument(
+        user_id=user["user_id"],
+        filename=safe_title,
+        file_type="webpage",
+        file_size_bytes=len(raw_text.encode("utf-8")),
+        sha256_hash=sha256_hash,
+        word_count=word_count,
+        page_count=max(1, word_count // 350),
+        category=analysis["category"],
+        risk_score=analysis["risk_score"],
+        risk_level=analysis["risk_level"],
+        analysis_mode=analysis.get("analysis_mode", "gemini"),
+        pii_redacted_count=pii_count,
+        pii_breakdown_json=json.dumps(pii_breakdown),
+        encrypted_text=encrypt_text(redacted_text, aad=user["user_id"]),
+        encrypted_analysis_json=encrypt_text(json.dumps(analysis), aad=user["user_id"]),
+    )
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+
+    chunks_indexed = index_document_chunks(user["user_id"], doc.id, redacted_text)
+    _log_audit(
+        db,
+        "WEBPAGE_SCAN",
+        request,
+        user_id=user["user_id"],
+        detail=f"Scanned '{safe_title}' (risk={doc.risk_score}, pii={pii_count})",
+    )
+
+    return {
+        "document_id": doc.id,
+        "filename": doc.filename,
+        "file_type": doc.file_type,
+        "word_count": doc.word_count,
+        "pii_redacted": pii_count,
+        "pii_breakdown": pii_breakdown,
+        "chunks_indexed": chunks_indexed,
+        "created_at": doc.created_at.isoformat(),
+        "analysis": analysis,
+    }
+
+
+# --- Document Listing, Detail, Export, Q&A, Compare & Delete ---
+@app.get("/api/v1/documents")
+def list_documents(
+    q: Optional[str] = Query(default=None),
+    category: Optional[str] = Query(default=None),
+    risk_level: Optional[str] = Query(default=None),
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    query = db.query(PolicyDocument).filter(PolicyDocument.user_id == user["user_id"])
+    if category and category != "All":
+        query = query.filter(PolicyDocument.category == category)
+    if risk_level and risk_level != "All":
+        query = query.filter(PolicyDocument.risk_level == risk_level)
+
+    docs = query.order_by(PolicyDocument.created_at.desc()).all()
+    results = []
+    search_lower = q.strip().lower() if q else ""
+    for d in docs:
+        analysis = json.loads(_decrypt_doc_field(d.encrypted_analysis_json, user["user_id"]))
+        if search_lower:
+            haystack = f"{d.filename} {d.category} {analysis.get('executive_summary', '')}".lower()
+            if search_lower not in haystack:
+                continue
+        results.append(
+            {
+                "document_id": d.id,
+                "filename": d.filename,
+                "file_type": d.file_type,
+                "file_size_bytes": d.file_size_bytes,
+                "sha256_hash": d.sha256_hash,
+                "word_count": d.word_count,
+                "page_count": d.page_count,
+                "category": d.category,
+                "risk_score": d.risk_score,
+                "risk_level": d.risk_level,
+                "analysis_mode": d.analysis_mode,
+                "pii_redacted": d.pii_redacted_count,
+                "pii_breakdown": json.loads(d.pii_breakdown_json or "{}"),
+                "created_at": d.created_at.isoformat(),
+                "analysis": analysis,
+            }
+        )
+    return results
+
+
+@app.get("/api/v1/documents/{doc_id}")
+def get_document_detail(
+    doc_id: str,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    doc = db.query(PolicyDocument).filter(
+        PolicyDocument.id == doc_id, PolicyDocument.user_id == user["user_id"]
+    ).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    redacted_text = _decrypt_doc_field(doc.encrypted_text, user["user_id"])
+    analysis = json.loads(_decrypt_doc_field(doc.encrypted_analysis_json, user["user_id"]))
+    history_rows = (
+        db.query(QAHistory)
+        .filter(QAHistory.doc_id == doc_id, QAHistory.user_id == user["user_id"])
+        .order_by(QAHistory.created_at.asc())
+        .all()
+    )
+    qa_history = [
+        {
+            "id": h.id,
+            "question": _decrypt_doc_field(h.encrypted_question, user["user_id"]),
+            "answer": _decrypt_doc_field(h.encrypted_answer, user["user_id"]),
+            "citations": json.loads(h.citations_json or "[]"),
+            "created_at": h.created_at.isoformat(),
+        }
+        for h in history_rows
+    ]
+
+    return {
+        "document_id": doc.id,
+        "filename": doc.filename,
+        "file_type": doc.file_type,
+        "file_size_bytes": doc.file_size_bytes,
+        "sha256_hash": doc.sha256_hash,
+        "word_count": doc.word_count,
+        "page_count": doc.page_count,
+        "category": doc.category,
+        "risk_score": doc.risk_score,
+        "risk_level": doc.risk_level,
+        "analysis_mode": doc.analysis_mode,
+        "pii_redacted": doc.pii_redacted_count,
+        "pii_breakdown": json.loads(doc.pii_breakdown_json or "{}"),
+        "created_at": doc.created_at.isoformat(),
+        "redacted_text_preview": redacted_text[:12000],
+        "analysis": analysis,
+        "qa_history": qa_history,
+    }
+
+
+@app.get("/api/v1/documents/{doc_id}/export")
+def export_document_report(
+    request: Request,
+    doc_id: str,
+    format: str = Query(default="markdown", pattern="^(markdown|json)$"),
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    doc = db.query(PolicyDocument).filter(
+        PolicyDocument.id == doc_id, PolicyDocument.user_id == user["user_id"]
+    ).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    analysis = json.loads(_decrypt_doc_field(doc.encrypted_analysis_json, user["user_id"]))
+    _log_audit(db, "DOC_EXPORT", request, user_id=user["user_id"], detail=f"Exported {doc.filename} ({format})")
+
+    if format == "json":
+        return {
+            "report_generated_at": datetime.now(timezone.utc).isoformat(),
+            "document_id": doc.id,
+            "filename": doc.filename,
+            "sha256_hash": doc.sha256_hash,
+            "pii_redacted": doc.pii_redacted_count,
+            "analysis": analysis,
+        }
+
+    flags_md = "\n".join(
+        f"- **[{f['severity']}] {f['clause_summary']}**: {f['explanation']} _(Recommendation: {f.get('recommendation', 'Review carefully')})_"
+        for f in analysis.get("red_flags", [])
+    ) or "- None detected."
+    obligations_md = "\n".join(f"- {o}" for o in analysis.get("key_obligations", [])) or "- None listed."
+    deadlines_md = "\n".join(f"- {d}" for d in analysis.get("important_deadlines", [])) or "- None listed."
+
+    md = f"""# PolicyGuard AI — Security & Compliance Audit Report
+
+- **Document:** {doc.filename} (`{doc.file_type}`)
+- **Category:** {analysis.get('category')}
+- **Risk Score:** {analysis.get('risk_score')}/100 ({analysis.get('risk_level')})
+- **PII Scrubbed:** {doc.pii_redacted_count} items
+- **SHA-256 Integrity:** `{doc.sha256_hash}`
+- **Analyzed At:** {doc.created_at.isoformat()}
+
+## Executive Summary
+{analysis.get('executive_summary', '')}
+
+## Data Sharing Practices
+{analysis.get('data_sharing_practices', '')}
+
+## Red Flags
+{flags_md}
+
+## Key Obligations
+{obligations_md}
+
+## Important Deadlines
+{deadlines_md}
+"""
+    return PlainTextResponse(content=md, media_type="text/markdown")
+
+
+@app.post("/api/v1/documents/{doc_id}/qa")
+@limiter.limit("60/hour")
+def ask_document(
+    request: Request,
+    doc_id: str,
+    body: QARequest,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    doc = db.query(PolicyDocument).filter(
+        PolicyDocument.id == doc_id, PolicyDocument.user_id == user["user_id"]
+    ).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    redacted_q, _, _ = redact_pii(body.question)
+    decrypted_text = _decrypt_doc_field(doc.encrypted_text, user["user_id"])
+    result = answer_policy_question(
+        user["user_id"], doc_id, redacted_q, fallback_text=decrypted_text
+    )
+
+    qa_row = QAHistory(
+        user_id=user["user_id"],
+        doc_id=doc_id,
+        encrypted_question=encrypt_text(redacted_q, aad=user["user_id"]),
+        encrypted_answer=encrypt_text(result["answer"], aad=user["user_id"]),
+        citations_json=json.dumps(result.get("citations", [])),
+    )
+    db.add(qa_row)
+    db.commit()
+
+    _log_audit(db, "DOC_QA", request, user_id=user["user_id"], detail=f"RAG query on {doc.filename}")
+    return result
+
+
+@app.post("/api/v1/documents/compare")
+@limiter.limit("30/hour")
+def compare_policies(
+    request: Request,
+    body: CompareRequest,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if body.doc_id_a == body.doc_id_b:
+        raise HTTPException(status_code=400, detail="Select two different documents to compare.")
+
+    doc_a = db.query(PolicyDocument).filter(
+        PolicyDocument.id == body.doc_id_a, PolicyDocument.user_id == user["user_id"]
+    ).first()
+    doc_b = db.query(PolicyDocument).filter(
+        PolicyDocument.id == body.doc_id_b, PolicyDocument.user_id == user["user_id"]
+    ).first()
+    if not doc_a or not doc_b:
+        raise HTTPException(status_code=404, detail="One or both documents not found.")
+
+    text_a = _decrypt_doc_field(doc_a.encrypted_text, user["user_id"])
+    text_b = _decrypt_doc_field(doc_b.encrypted_text, user["user_id"])
+    comparison = compare_two_policies(text_a, text_b, name_a=doc_a.filename, name_b=doc_b.filename)
+
+    _log_audit(
+        db,
+        "DOC_COMPARE",
+        request,
+        user_id=user["user_id"],
+        detail=f"Compared {doc_a.filename} vs {doc_b.filename}",
+    )
+    return {
+        "doc_a": {"document_id": doc_a.id, "filename": doc_a.filename, "risk_score": doc_a.risk_score},
+        "doc_b": {"document_id": doc_b.id, "filename": doc_b.filename, "risk_score": doc_b.risk_score},
+        "comparison": comparison,
+    }
+
+
+@app.delete("/api/v1/documents/{doc_id}")
+def delete_document(
+    request: Request,
+    doc_id: str,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Right-to-be-forgotten: purges encrypted DB record, Q&A history, AND vector embeddings."""
+    doc = db.query(PolicyDocument).filter(
+        PolicyDocument.id == doc_id, PolicyDocument.user_id == user["user_id"]
+    ).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    filename = doc.filename
+    delete_document_chunks(doc_id)
+    db.query(QAHistory).filter(QAHistory.doc_id == doc_id, QAHistory.user_id == user["user_id"]).delete()
+    db.delete(doc)
+    db.commit()
+
+    _log_audit(db, "DOC_PURGE", request, user_id=user["user_id"], detail=f"Right-to-be-forgotten purge: {filename}")
+    return {"status": "deleted", "document_id": doc_id}
+
+
+# --- Security & Portfolio Analytics ---
+@app.get("/api/v1/security/overview")
+def security_overview(
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    docs = db.query(PolicyDocument).filter(PolicyDocument.user_id == user["user_id"]).all()
+    total_docs = len(docs)
+    avg_risk = round(sum(d.risk_score for d in docs) / total_docs, 1) if total_docs else 0
+    high_risk = sum(1 for d in docs if d.risk_score >= 70)
+    med_risk = sum(1 for d in docs if 40 <= d.risk_score < 70)
+    low_risk = sum(1 for d in docs if d.risk_score < 40)
+    total_pii = sum(d.pii_redacted_count for d in docs)
+
+    pii_totals: dict[str, int] = {}
+    category_counts: dict[str, int] = {}
+    for d in docs:
+        category_counts[d.category] = category_counts.get(d.category, 0) + 1
+        try:
+            bd = json.loads(d.pii_breakdown_json or "{}")
+            for k, v in bd.items():
+                pii_totals[k] = pii_totals.get(k, 0) + v
+        except Exception:
+            pass
+
+    logs = (
+        db.query(SecurityAuditLog)
+        .filter(SecurityAuditLog.user_id == user["user_id"])
+        .order_by(SecurityAuditLog.created_at.desc())
+        .limit(25)
+        .all()
+    )
+
+    return {
+        "metrics": {
+            "total_documents": total_docs,
+            "average_risk_score": avg_risk,
+            "high_risk_count": high_risk,
+            "medium_risk_count": med_risk,
+            "low_risk_count": low_risk,
+            "total_pii_redacted": total_pii,
+            "pii_breakdown": pii_totals,
+            "category_distribution": category_counts,
+        },
+        "defense_layers": [
+            {"name": "AES-256-GCM Encryption at Rest", "status": "Active", "detail": "Per-tenant AAD binding enabled"},
+            {"name": "Pre-LLM PII & Secret Redaction", "status": "Active", "detail": "Luhn CC + Email/Phone/SSN/API-Key scrubbing"},
+            {"name": "Strict Tenant Isolation", "status": "Active", "detail": "JWT sub + ChromaDB user_id metadata filtering"},
+            {"name": "Auth & Session Hardening", "status": "Active", "detail": "Bcrypt (12 rounds) + Refresh Rotation + Brute-force Lockout"},
+            {"name": "Upload & API Defense", "status": "Active", "detail": "15 MB cap, Magic-Byte verification, SlowAPI rate limits, HSTS/CSP headers"},
+        ],
+        "audit_logs": [
+            {
+                "id": log.id,
+                "event_type": log.event_type,
+                "ip_address": log.ip_address,
+                "status": log.status,
+                "detail": log.detail,
+                "created_at": log.created_at.isoformat(),
+            }
+            for log in logs
+        ],
+    }
+
+
+@app.get("/api/v1/security/export-all")
+def export_entire_vault(
+    request: Request,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """GDPR data portability export of all user's decrypted policy insights."""
+    docs = (
+        db.query(PolicyDocument)
+        .filter(PolicyDocument.user_id == user["user_id"])
+        .order_by(PolicyDocument.created_at.desc())
+        .all()
+    )
+    exported_docs = []
+    for d in docs:
+        exported_docs.append(
+            {
+                "document_id": d.id,
+                "filename": d.filename,
+                "file_type": d.file_type,
+                "sha256_hash": d.sha256_hash,
+                "category": d.category,
+                "risk_score": d.risk_score,
+                "pii_redacted": d.pii_redacted_count,
+                "created_at": d.created_at.isoformat(),
+                "analysis": json.loads(_decrypt_doc_field(d.encrypted_analysis_json, user["user_id"])),
+            }
+        )
+    _log_audit(db, "VAULT_EXPORT_ALL", request, user_id=user["user_id"], detail=f"Exported {len(exported_docs)} encrypted records")
+    return {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "user_email": user["email"],
+        "total_documents": len(exported_docs),
+        "documents": exported_docs,
+    }
