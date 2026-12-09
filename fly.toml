@@ -1,5 +1,5 @@
 # Fly.io Production Deployment Configuration for PolicyGuard AI
-app = "policyguardai"
+app = "policyguard-ai"
 primary_region = "iad"
 
 [build]
@@ -10,7 +10,7 @@ primary_region = "iad"
   PORT = "8000"
   DATABASE_URL = "sqlite:////app/data/policyguard.db"
   CHROMA_STORE_PATH = "/app/data/chroma_store"
-  ALLOWED_ORIGINS = "https://policyguardai.fly.dev"
+  ALLOWED_ORIGINS = "https://policyguard-ai.fly.dev,https://policyguardai.fly.dev"
   FORCE_HTTPS = "true"
   MAX_FILE_MB = "15"
 
