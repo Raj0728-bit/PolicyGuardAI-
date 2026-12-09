@@ -72,11 +72,17 @@ def verify_password(password: str, hashed: str) -> bool:
 
 
 # --- JWT Authentication (Access + Refresh + Revocation) ---
-def _build_token(user_id: str, email: str, token_type: str, token_version: int, delta: timedelta) -> str:
+VALID_ROLES = {"admin", "analyst", "viewer"}
+
+
+def _build_token(
+    user_id: str, email: str, token_type: str, token_version: int, delta: timedelta, role: str = "admin"
+) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "sub": user_id,
         "email": email,
+        "role": role,
         "type": token_type,
         "tv": token_version,
         "jti": str(uuid.uuid4()),
@@ -86,15 +92,15 @@ def _build_token(user_id: str, email: str, token_type: str, token_version: int, 
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
-def create_access_token(user_id: str, email: str, token_version: int = 1) -> str:
+def create_access_token(user_id: str, email: str, token_version: int = 1, role: str = "admin") -> str:
     return _build_token(
-        user_id, email, "access", token_version, timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+        user_id, email, "access", token_version, timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES), role=role
     )
 
 
-def create_refresh_token(user_id: str, email: str, token_version: int = 1) -> str:
+def create_refresh_token(user_id: str, email: str, token_version: int = 1, role: str = "admin") -> str:
     return _build_token(
-        user_id, email, "refresh", token_version, timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
+        user_id, email, "refresh", token_version, timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS), role=role
     )
 
 
@@ -142,10 +148,25 @@ def get_current_user(
         "user_id": user.id,
         "email": user.email,
         "full_name": user.full_name,
+        "role": getattr(user, "role", "admin") or "admin",
         "jti": jti,
         "exp": payload.get("exp"),
         "token_version": user.token_version,
     }
+
+
+def require_roles(*allowed_roles: str):
+    """Least-privilege RBAC dependency enforcing explicit role permissions."""
+    def _role_guard(user: dict = Depends(get_current_user)) -> dict:
+        role = user.get("role", "viewer")
+        if role not in allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Insufficient permissions for role '{role}'. Required: {', '.join(allowed_roles)}.",
+            )
+        return user
+
+    return _role_guard
 
 
 # --- AES-256-GCM Encryption at Rest (with Tenant AAD binding) ---

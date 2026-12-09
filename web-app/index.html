@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PolicyGuard AI — Zero-Trust Policy Intelligence v3.0</title>
+  <title>PolicyGuard AI — Zero-Trust Policy Intelligence v3.2</title>
   <link rel="icon" type="image/png" href="icon.png" />
   <link rel="apple-touch-icon" href="icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -68,7 +68,7 @@
   <!-- Command Palette (Ctrl+K) -->
   <div id="cmdPalette" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
     <div class="modal-card glass-panel cmd-card">
-      <input id="cmdSearchInput" type="search" placeholder="Type a command or policy name... (Esc to close)" autocomplete="off" />
+      <input id="cmdSearchInput" type="search" placeholder="Jump to view, policy, or compliance check... (Esc to close)" autocomplete="off" />
       <div id="cmdResults" class="cmd-results"></div>
     </div>
   </div>
@@ -82,36 +82,36 @@
         </div>
         <div>
           <span class="brand-name">PolicyGuard AI</span>
-          <span class="brand-tag">v3.0 Zero-Trust Intelligence</span>
+          <span class="brand-tag">v3.2 Zero-Trust Governance Studio</span>
         </div>
       </div>
 
-      <div class="hero-kicker">CRYPTOGRAPHICALLY ISOLATED POLICY STUDIO</div>
-      <h1 class="hero-title">Decode every contract.<br /><span class="gradient-text">Expose every hidden clause.</span></h1>
+      <div class="hero-kicker">ZERO-TRUST POLICY INTELLIGENCE &amp; DEVSECOPS</div>
+      <h1 class="hero-title">Decode every contract.<br /><span class="gradient-text">Automate every compliance gate.</span></h1>
       <p class="hero-subtitle">
-        Upload policies, scan live webpages, or paste legal text. Sensitive PII is redacted pre-LLM, clauses are mapped onto a 5-axis Risk Radar, and every record is sealed with tenant-bound AES-256-GCM encryption.
+        Query your encrypted policy vault in plain English, generate automated SOC 2 / GDPR remediation rewrites, enforce CI/CD pipeline security gates, and monitor real-time risk heatmaps.
       </p>
 
       <div class="feature-pillars">
         <div class="pillar-card">
           <span class="pillar-dot cyan"></span>
           <div>
-            <strong>AES-256-GCM + Tenant AAD</strong>
-            <p>Every policy text, insight, and Q&amp;A record is encrypted at rest and cryptographically bound to your user ID.</p>
+            <strong>AES-256-GCM + Least-Privilege RBAC</strong>
+            <p>Tenant-AAD encrypted vault, automated PII scrubbing, and strict Admin / Analyst / Viewer role enforcement.</p>
           </div>
         </div>
         <div class="pillar-card">
           <span class="pillar-dot emerald"></span>
           <div>
-            <strong>Pre-LLM PII &amp; Secret Scrubbing</strong>
-            <p>Emails, phones, SSNs, Luhn-verified cards, IBANs, and API keys are masked before leaving your server.</p>
+            <strong>NLQ Vault Search + Auto-Remediation</strong>
+            <p>Ask natural language questions across all policies and generate compliant clause rewrites in one click.</p>
           </div>
         </div>
         <div class="pillar-card">
           <span class="pillar-dot violet"></span>
           <div>
-            <strong>19 Formats + 5-Axis Risk Radar</strong>
-            <p>Parse PDF (with OCR), DOCX, XLSX, PPTX, HTML, JSON, XML, and images with citation-backed RAG Q&amp;A.</p>
+            <strong>SOC 2 Compliance + CI/CD Security Gates</strong>
+            <p>Track SOC 2 Trust Services Criteria readiness and block non-compliant policy merges in real time.</p>
           </div>
         </div>
       </div>
@@ -157,9 +157,11 @@
         </form>
 
         <div class="auth-footer-note">
-          <span>Bcrypt 12-round hashing</span>
+          <span>Bcrypt 12-round</span>
           <span>•</span>
-          <span>HS256 JWT + Refresh Rotation</span>
+          <span>HS256 JWT + RBAC</span>
+          <span>•</span>
+          <span>AES-256-GCM</span>
         </div>
       </div>
     </section>
@@ -177,7 +179,7 @@
           </div>
           <div>
             <div class="brand-name">PolicyGuard AI</div>
-            <div class="brand-sub">v3.0 Zero-Trust</div>
+            <div class="brand-sub">v3.2 Zero-Trust</div>
           </div>
         </div>
         <button id="closeDrawerBtn" class="btn btn-ghost btn-xs mobile-only" type="button" aria-label="Close Menu">Close</button>
@@ -186,15 +188,23 @@
       <nav class="nav-menu" aria-label="Primary Navigation">
         <button class="nav-item active" data-view="analyzer" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-          <span>Policy Analyzer</span>
+          <span>Analyzer &amp; Remediate</span>
+        </button>
+        <button class="nav-item" data-view="telemetry" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          <span>Heatmap &amp; Telemetry</span>
         </button>
         <button class="nav-item" data-view="compare" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="8" height="16" rx="1"/><rect x="13" y="4" width="8" height="16" rx="1"/></svg>
-          <span>Policy Compare</span>
+          <span>Inline Compare</span>
+        </button>
+        <button class="nav-item" data-view="compliance" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          <span>Compliance (SOC 2)</span>
         </button>
         <button class="nav-item" data-view="security" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-          <span>Security &amp; Audit</span>
+          <span>Security, RBAC &amp; CI/CD</span>
         </button>
       </nav>
 
@@ -238,7 +248,7 @@
           <div id="userAvatar" class="avatar">U</div>
           <div class="user-meta">
             <div id="userEmailLabel" class="user-email">user@domain.com</div>
-            <div class="user-status">AES-256-GCM • Settings</div>
+            <div class="user-status"><span id="userRoleBadge" class="role-pill">ADMIN</span> • AES-256</div>
           </div>
         </div>
         <button id="logoutBtn" class="btn btn-ghost btn-sm" type="button" title="Sign Out">Sign Out</button>
@@ -258,22 +268,44 @@
             <span id="apiStatusText">API Connected</span>
           </span>
           <span id="aiModeBadge" class="mode-badge">AI Engine: Checking...</span>
+          <span id="topRoleBadge" class="mode-badge">Role: admin</span>
         </div>
         <div class="topbar-actions">
           <button id="themeToggleBtn" class="btn btn-ghost btn-sm" type="button" title="Toggle Dark / Frost Theme" aria-label="Toggle Theme">
             &#9788; Frost
           </button>
           <button id="cmdPaletteBtn" class="btn btn-ghost btn-sm desktop-only" type="button" title="Quick Command Palette (Ctrl+K)">
-            &#8984;K Quick Jump
+            &#8984;K Jump
           </button>
           <button id="accountSettingsTopBtn" class="btn btn-secondary btn-sm" type="button">
             Account
           </button>
           <button id="copyTokenBtn" class="btn btn-secondary btn-sm" type="button">
-            Copy Extension JWT
+            Copy JWT
           </button>
         </div>
       </header>
+
+      <!-- Natural Language Query (NLQ) Universal Vault Search Bar -->
+      <section class="glass-panel nlq-bar-card">
+        <form id="nlqForm" class="nlq-form">
+          <div class="nlq-input-wrap">
+            <span class="nlq-badge">NLQ</span>
+            <input
+              id="nlqInput"
+              type="text"
+              placeholder="Ask in natural language across all encrypted policies (e.g., 'Show high risk privacy policies with arbitration')"
+            />
+          </div>
+          <button id="nlqSubmitBtn" class="btn btn-primary btn-sm" type="submit">Query Vault</button>
+        </form>
+        <div class="nlq-chips">
+          <button type="button" class="prompt-chip nlq-preset">Show all high risk privacy policies</button>
+          <button type="button" class="prompt-chip nlq-preset">Which policies mention GDPR or data deletion?</button>
+          <button type="button" class="prompt-chip nlq-preset">Find auto-renewal and arbitration clauses</button>
+        </div>
+        <div id="nlqResultPanel" class="nlq-result hidden"></div>
+      </section>
 
       <!-- KPI Strip -->
       <section class="kpi-grid">
@@ -299,9 +331,8 @@
         </div>
       </section>
 
-      <!-- VIEW 1: Analyzer & RAG -->
+      <!-- VIEW 1: Analyzer & Remediation -->
       <section id="view-analyzer" class="view-section active">
-        <!-- Upload / Text Scan Panel -->
         <div class="glass-panel intake-panel">
           <div class="panel-header-row">
             <div>
@@ -341,7 +372,6 @@
             </div>
           </div>
 
-          <!-- Live Zero-Trust Pipeline Indicator -->
           <div id="pipelineStepper" class="pipeline-stepper" aria-label="Security Pipeline Status">
             <span class="pipe-step" data-step="1">1. Signature Check</span>
             <span class="pipe-step" data-step="2">2. Parse &amp; OCR</span>
@@ -351,9 +381,8 @@
           </div>
         </div>
 
-        <!-- Split Workspace: Insights + Citation Q&A -->
         <div class="workspace-grid">
-          <!-- Left: Insights -->
+          <!-- Left: Insights & Remediation -->
           <div class="glass-panel insights-panel">
             <div class="panel-header-row">
               <div>
@@ -372,11 +401,10 @@
             <div id="insightsEmpty" class="empty-state">
               <div class="empty-icon">&#128737;</div>
               <h3>No Active Document Selected</h3>
-              <p>Upload a policy file or paste text above (try a Quick Demo Preset). PolicyGuard AI maps clauses onto a 5-axis Risk Radar, scrubs PII, and indexes chunks for citation-backed Q&amp;A.</p>
+              <p>Upload a policy file, paste text, or run a Natural Language Query above. PolicyGuard AI maps clauses onto a 5-axis Risk Radar, generates automated remediation playbooks, and indexes chunks for citation-backed Q&amp;A.</p>
             </div>
 
             <div id="insightsContent" class="hidden">
-              <!-- Risk Gauge + Radar + Metadata -->
               <div class="risk-hero">
                 <div class="gauge-wrap">
                   <svg class="risk-gauge" viewBox="0 0 120 120">
@@ -399,18 +427,17 @@
                 </div>
               </div>
 
-              <!-- 5-Axis Risk Radar -->
               <div id="riskRadarCard" class="radar-card">
                 <div class="radar-svg-wrap" id="riskRadarSvg"></div>
                 <div class="radar-bars" id="riskRadarBars"></div>
               </div>
 
-              <!-- Sub-tabs inside insights -->
               <div class="subtabs">
-                <button class="subtab active" data-subtab="flags" type="button">Red Flags &amp; Clauses</button>
-                <button class="subtab" data-subtab="obligations" type="button">Obligations &amp; Deadlines</button>
-                <button class="subtab" data-subtab="privacy" type="button">PII &amp; Data Sharing</button>
-                <button class="subtab" data-subtab="preview" type="button">Masked Text Preview</button>
+                <button class="subtab active" data-subtab="flags" type="button">Red Flags</button>
+                <button class="subtab" data-subtab="remediate" type="button">Auto-Remediate</button>
+                <button class="subtab" data-subtab="obligations" type="button">Obligations</button>
+                <button class="subtab" data-subtab="privacy" type="button">PII &amp; Sharing</button>
+                <button class="subtab" data-subtab="preview" type="button">Masked Text</button>
               </div>
 
               <div id="subtab-flags" class="subtab-pane active">
@@ -421,6 +448,20 @@
                   <button type="button" class="sev-chip" data-sev="Low">Low</button>
                 </div>
                 <div id="redFlagsList" class="flags-list"></div>
+              </div>
+
+              <div id="subtab-remediate" class="subtab-pane">
+                <div class="remediation-header">
+                  <div>
+                    <strong id="remediationScoreLine">Original vs Projected Risk</strong>
+                    <div id="remediationSummary" class="muted">Automated remediation workflow for non-compliant clauses.</div>
+                  </div>
+                  <div class="doc-actions">
+                    <button id="regenRemediationBtn" class="btn btn-secondary btn-xs" type="button">Regenerate</button>
+                    <button id="copyAddendumBtn" class="btn btn-primary btn-xs" type="button">Copy Addendum</button>
+                  </div>
+                </div>
+                <div id="remediationList" class="flags-list" style="margin-top: 10px;"></div>
               </div>
 
               <div id="subtab-obligations" class="subtab-pane">
@@ -476,13 +517,48 @@
         </div>
       </section>
 
-      <!-- VIEW 2: Policy Compare -->
+      <!-- VIEW 2: Visual Risk Heatmap & Real-Time Telemetry -->
+      <section id="view-telemetry" class="view-section">
+        <div class="glass-panel">
+          <div class="panel-header-row">
+            <div>
+              <h2>Visual Risk Heatmap Matrix</h2>
+              <p class="muted">Cross-portfolio risk intensity across all encrypted policies and 5 compliance risk pillars. Click any row to inspect or remediate.</p>
+            </div>
+            <div class="doc-actions">
+              <span class="pill pill-low">0–39 Low</span>
+              <span class="pill pill-med">40–69 Med</span>
+              <span class="pill pill-high">70–100 High</span>
+            </div>
+          </div>
+          <div id="riskHeatmapContainer" class="heatmap-wrap"></div>
+        </div>
+
+        <div class="security-grid" style="margin-top: 18px;">
+          <div class="glass-panel">
+            <div class="panel-header-row">
+              <div>
+                <h2>Real-Time Telemetry Stream</h2>
+                <p class="muted">Live portfolio risk distribution &amp; PII scrubbing metrics.</p>
+              </div>
+              <button id="refreshTelemetryBtn" class="btn btn-secondary btn-xs" type="button">Sync Now</button>
+            </div>
+            <div id="telemetryLiveCharts" class="telemetry-wrap"></div>
+          </div>
+          <div class="glass-panel">
+            <h2>PII &amp; Secret Redaction Breakdown</h2>
+            <div id="piiTelemetryCharts" class="telemetry-wrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: Inline Policy Compare -->
       <section id="view-compare" class="view-section">
         <div class="glass-panel">
           <div class="panel-header-row">
             <div>
-              <h2>Side-by-Side Policy Comparison</h2>
-              <p class="muted">Compare any two encrypted policies in your vault across privacy, user rights, liability, and billing terms.</p>
+              <h2>Inline Side-by-Side Policy Comparison</h2>
+              <p class="muted">Compare two encrypted policies inline across all 5 risk dimensions, privacy, user rights, liability, and billing terms.</p>
             </div>
           </div>
 
@@ -503,7 +579,44 @@
         </div>
       </section>
 
-      <!-- VIEW 3: Security & Audit Center -->
+      <!-- VIEW 4: Dedicated Compliance Hub (SOC 2, GDPR, CCPA, ISO 27001) -->
+      <section id="view-compliance" class="view-section">
+        <div class="glass-panel">
+          <div class="panel-header-row">
+            <div>
+              <h2>Compliance Readiness Hub (SOC 2, GDPR, CCPA, ISO 27001)</h2>
+              <p class="muted">Continuous automated control evaluation across your encrypted policy portfolio.</p>
+            </div>
+            <button id="refreshComplianceBtn" class="btn btn-secondary btn-xs" type="button">Re-Evaluate Controls</button>
+          </div>
+          <div id="complianceFrameworkCards" class="compliance-cards-grid"></div>
+        </div>
+
+        <div class="glass-panel" style="margin-top: 18px;">
+          <div class="panel-header-row">
+            <div>
+              <h2>SOC 2 Trust Services Criteria Matrix</h2>
+              <p class="muted">Control-level readiness across Security (CC6), Confidentiality (C1), and Privacy (P3/P4).</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="audit-table">
+              <thead>
+                <tr>
+                  <th>Control ID</th>
+                  <th>Trust Domain</th>
+                  <th>Requirement</th>
+                  <th>Status</th>
+                  <th>Automated Evidence</th>
+                </tr>
+              </thead>
+              <tbody id="soc2TableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: Security, RBAC, CI/CD & Webhooks -->
       <section id="view-security" class="view-section">
         <div class="security-grid">
           <div class="glass-panel">
@@ -518,11 +631,61 @@
           </div>
 
           <div class="glass-panel">
-            <h2>PII &amp; Category Telemetry</h2>
-            <div id="securityCharts" class="telemetry-wrap"></div>
+            <div class="panel-header-row">
+              <div>
+                <h2>Role-Based Access Control (RBAC)</h2>
+                <p class="muted">Least-privilege permissions (`admin`, `analyst`, `viewer`). Admins manage user roles.</p>
+              </div>
+            </div>
+            <div id="rbacUsersList" class="defense-list"></div>
           </div>
         </div>
 
+        <!-- CI/CD Pipeline Security Hooks -->
+        <div class="glass-panel" style="margin-top: 20px;">
+          <div class="panel-header-row">
+            <div>
+              <h2>CI/CD Pipeline Security Validation Hooks</h2>
+              <p class="muted">Block high-risk or non-compliant policies automatically in GitHub Actions, GitLab CI, or Jenkins via <code>/api/v1/cicd/validate</code>.</p>
+            </div>
+          </div>
+
+          <form id="cicdTokenForm" class="webhook-form">
+            <input id="ciNameInput" type="text" placeholder="Pipeline Name (e.g., GitHub Actions Main)" required />
+            <input id="ciThresholdInput" type="number" min="0" max="100" value="70" title="Max Allowed Risk Score" />
+            <select id="ciFailHighSelect" aria-label="Fail on High Severity">
+              <option value="true">Block High Flags</option>
+              <option value="false">Threshold Only</option>
+            </select>
+            <button id="createCiTokenBtn" class="btn btn-primary btn-sm" type="submit">Generate CI Token</button>
+          </form>
+
+          <div id="ciTokenBanner" class="secret-banner hidden">
+            <div>
+              <strong>Save your CI/CD Pipeline Token (<code>X-CI-Token</code>, shown once):</strong>
+              <code id="ciTokenValue" class="mono-code"></code>
+            </div>
+            <button id="copyCiTokenBtn" class="btn btn-secondary btn-xs" type="button">Copy Token</button>
+          </div>
+
+          <div class="security-grid" style="margin-top: 14px;">
+            <div>
+              <h4 style="margin:0 0 8px;">Active Pipeline Tokens</h4>
+              <div id="cicdTokensList" class="defense-list"></div>
+            </div>
+            <div>
+              <h4 style="margin:0 0 8px;">Live CI/CD Policy Gate Simulator</h4>
+              <div class="text-intake">
+                <input id="ciSimFileInput" type="text" value="PRIVACY.md" placeholder="Filename (e.g., PRIVACY.md)" />
+                <textarea id="ciSimTextInput" rows="3" placeholder="Paste policy diff to test CI/CD pass/fail gate...">We comply with GDPR and never sell personal data. Users may delete data within 15 days.</textarea>
+                <button id="runCiSimBtn" class="btn btn-secondary btn-sm" type="button">Run Real-Time CI Gate Check</button>
+                <div id="ciSimOutput" class="info-box hidden"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Real-Time High-Risk Webhooks -->
         <div class="glass-panel" style="margin-top: 20px;">
           <div class="panel-header-row">
             <div>
@@ -558,11 +721,12 @@
           </div>
         </div>
 
+        <!-- Security Audit Trail -->
         <div class="glass-panel" style="margin-top: 20px;">
           <div class="panel-header-row">
             <div>
               <h2>Security Audit Trail</h2>
-              <p class="muted">Recent authentication, ingestion, webhook, export, and right-to-be-forgotten purge events.</p>
+              <p class="muted">Recent authentication, RBAC, CI/CD, remediation, webhook, export, and purge events.</p>
             </div>
             <div class="doc-actions">
               <button id="exportAuditPdfBtn" class="btn btn-primary btn-xs" type="button">Export Audit PDF</button>

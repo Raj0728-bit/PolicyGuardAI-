@@ -238,12 +238,34 @@
   async function enterApp() {
     $("authView").classList.add("hidden");
     $("appShell").classList.remove("hidden");
+
+    try {
+      const meRes = await apiFetch("/auth/me");
+      if (meRes.ok) {
+        const me = await meRes.json();
+        state.user = { ...(state.user || {}), email: me.email, full_name: me.full_name, role: me.role };
+        localStorage.setItem("pg_user", JSON.stringify(state.user));
+      }
+    } catch {
+      // Auth error handled by apiFetch
+    }
+
     const email = state.user?.email || "Account";
+    const role = (state.user?.role || "admin").toLowerCase();
     $("userEmailLabel").textContent = email;
     $("userAvatar").textContent = email.slice(0, 1).toUpperCase();
-    $("accountModalEmail").textContent = email;
+    $("userRoleBadge").textContent = role.toUpperCase();
+    $("topRoleBadge").textContent = `Role: ${role}`;
+    $("accountModalEmail").textContent = `${email} (${role})`;
 
-    await Promise.all([checkHealth(), loadDocuments(), loadSecurityOverview(), loadWebhooks()]);
+    await Promise.all([
+      checkHealth(),
+      loadDocuments(),
+      loadSecurityOverview(),
+      loadWebhooks(),
+      loadComplianceOverview(),
+      loadCicdAndRbac(),
+    ]);
   }
 
   async function checkHealth() {
@@ -270,6 +292,12 @@
     if (target === "security") {
       loadSecurityOverview();
       loadWebhooks();
+      loadCicdAndRbac();
+    } else if (target === "compliance") {
+      loadComplianceOverview();
+    } else if (target === "telemetry") {
+      renderRiskHeatmap();
+      loadSecurityOverview();
     }
   }
 
@@ -481,6 +509,7 @@
       state.documents = await res.json();
       renderVault();
       populateCompareSelects();
+      renderRiskHeatmap();
     } catch (err) {
       showToast(err.message, true);
     }
@@ -679,6 +708,7 @@
 
     renderRiskRadar(a.risk_dimensions);
     renderRedFlags(a.red_flags || []);
+    loadDocumentRemediation(doc.document_id);
 
     $("obligationsList").innerHTML = (a.key_obligations || []).map((o) => `<li>${escapeHtml(o)}</li>`).join("");
     $("deadlinesList").innerHTML = (a.important_deadlines || []).map((d) => `<li>${escapeHtml(d)}</li>`).join("");
@@ -906,6 +936,27 @@
       const b = data.doc_b;
       const out = $("compareResult");
       out.classList.remove("hidden");
+      const docAObj = state.documents.find((d) => d.document_id === doc_id_a);
+      const docBObj = state.documents.find((d) => d.document_id === doc_id_b);
+      const dimsA = docAObj?.analysis?.risk_dimensions || {};
+      const dimsB = docBObj?.analysis?.risk_dimensions || {};
+      const dimLabels = [
+        ["data_monetization", "Data Sharing & Monetization"],
+        ["legal_waivers", "Legal Waivers & Arbitration"],
+        ["billing_traps", "Billing & Auto-Renewal"],
+        ["unilateral_control", "Unilateral Control"],
+        ["retention_telemetry", "Retention & Telemetry"],
+      ];
+      const deltaRows = dimLabels
+        .map(([k, label]) => {
+          const va = Number(dimsA[k] ?? 15);
+          const vb = Number(dimsB[k] ?? 15);
+          const diff = va - vb;
+          const diffStr = diff === 0 ? "0" : diff > 0 ? `+${diff} (A higher)` : `${diff} (B higher)`;
+          return `<tr><td>${label}</td><td><span class="pill pill-${riskClass(va)}">${va}</span></td><td><span class="pill pill-${riskClass(vb)}">${vb}</span></td><td class="mono-code">${diffStr}</td></tr>`;
+        })
+        .join("");
+
       out.innerHTML = `
         <div class="compare-scoreboard">
           <div class="info-box">
@@ -920,6 +971,15 @@
         <div class="info-box">
           <h4>Safer Policy Determination: ${escapeHtml(c.safer_policy)}</h4>
           <p>${escapeHtml(c.risk_delta_summary)}</p>
+        </div>
+        <div class="info-box">
+          <h4>Inline Risk Dimension Diff</h4>
+          <div class="table-wrap">
+            <table class="inline-delta-table">
+              <thead><tr><th>Dimension</th><th>Policy A</th><th>Policy B</th><th>Delta</th></tr></thead>
+              <tbody>${deltaRows}</tbody>
+            </table>
+          </div>
         </div>
         <div class="compare-grid">
           <div class="info-box"><h4>Data Privacy Differences</h4><p>${escapeHtml(c.data_privacy_diff)}</p></div>
@@ -969,18 +1029,44 @@
 
       const cats = Object.entries(m.category_distribution || {});
       const maxCat = Math.max(1, ...cats.map(([, v]) => v));
-      $("securityCharts").innerHTML = cats.length
-        ? cats
-            .map(
-              ([k, v]) => `
+      if ($("securityCharts")) {
+        $("securityCharts").innerHTML = cats.length
+          ? cats
+              .map(
+                ([k, v]) => `
             <div class="bar-row">
               <div class="bar-label"><span>${escapeHtml(k)}</span><strong>${v}</strong></div>
               <div class="bar-track"><div class="bar-fill" style="width:${(v / maxCat) * 100}%"></div></div>
             </div>
           `
-            )
-            .join("")
-        : `<p class="muted">Upload policies to view category and PII scrubbing telemetry.</p>`;
+              )
+              .join("")
+          : `<p class="muted">Upload policies to view category and PII scrubbing telemetry.</p>`;
+      }
+
+      if ($("telemetryLiveCharts")) {
+        $("telemetryLiveCharts").innerHTML = `
+          <div class="bar-row"><div class="bar-label"><span>High Risk (&ge;70)</span><strong>${m.high_risk_count}</strong></div><div class="bar-track"><div class="bar-fill" style="width:${m.total_documents ? (m.high_risk_count / m.total_documents) * 100 : 0}%;background:#fb7185"></div></div></div>
+          <div class="bar-row"><div class="bar-label"><span>Medium Risk (40–69)</span><strong>${m.medium_risk_count}</strong></div><div class="bar-track"><div class="bar-fill" style="width:${m.total_documents ? (m.medium_risk_count / m.total_documents) * 100 : 0}%;background:#fbbf24"></div></div></div>
+          <div class="bar-row"><div class="bar-label"><span>Low Risk (&lt;40)</span><strong>${m.low_risk_count}</strong></div><div class="bar-track"><div class="bar-fill" style="width:${m.total_documents ? (m.low_risk_count / m.total_documents) * 100 : 0}%;background:#34d399"></div></div></div>
+        `;
+      }
+      if ($("piiTelemetryCharts")) {
+        const piiItems = Object.entries(m.pii_breakdown || {});
+        const maxPii = Math.max(1, ...piiItems.map(([, v]) => v));
+        $("piiTelemetryCharts").innerHTML = piiItems.length
+          ? piiItems
+              .map(
+                ([k, v]) => `
+              <div class="bar-row">
+                <div class="bar-label"><span>${escapeHtml(k)}</span><strong>${v}</strong></div>
+                <div class="bar-track"><div class="bar-fill" style="width:${(v / maxPii) * 100}%"></div></div>
+              </div>
+            `
+              )
+              .join("")
+          : `<p class="muted">No PII scrubbed yet. Scan documents containing contacts or IDs to populate telemetry.</p>`;
+      }
 
       $("auditTableBody").innerHTML = data.audit_logs
         .map(
@@ -1266,6 +1352,396 @@
     }
   });
 
+  // --- Natural Language Query (NLQ) Across Vault ---
+  async function runNlqQuery(queryText) {
+    const q = queryText.trim();
+    if (q.length < 2) return;
+    $("nlqSubmitBtn").disabled = true;
+    $("nlqSubmitBtn").textContent = "Querying...";
+    const panel = $("nlqResultPanel");
+    panel.classList.remove("hidden");
+    panel.innerHTML = `<span class="muted">Searching encrypted vault &amp; ChromaDB vectors...</span>`;
+
+    try {
+      const res = await apiFetch("/nlq/query", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: q }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "NLQ search failed.");
+
+      const cards = (data.matched_documents || [])
+        .map(
+          (m) => `
+        <button type="button" class="nlq-match-card" data-doc="${escapeHtml(m.document_id)}">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">
+            <strong style="font-size:12.5px;">${escapeHtml(m.filename)}</strong>
+            <span class="pill pill-${riskClass(m.risk_score)}">${m.risk_score}</span>
+          </div>
+          <div class="muted" style="font-size:11.5px;margin-top:4px;">${escapeHtml(m.category)} • ${m.red_flags_count} flag(s)</div>
+        </button>
+      `
+        )
+        .join("");
+
+      panel.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
+          <div>${escapeHtml(data.answer).replace(/\n/g, "<br>")}</div>
+          <button type="button" id="closeNlqResultBtn" class="btn btn-ghost btn-xs">Close</button>
+        </div>
+        ${cards ? `<div class="nlq-match-grid">${cards}</div>` : ""}
+      `;
+      $("closeNlqResultBtn")?.addEventListener("click", () => panel.classList.add("hidden"));
+      panel.querySelectorAll(".nlq-match-card").forEach((c) => {
+        c.addEventListener("click", () => {
+          switchView("analyzer");
+          selectDocument(c.dataset.doc);
+        });
+      });
+    } catch (err) {
+      panel.innerHTML = `<span class="danger-text">${escapeHtml(err.message)}</span>`;
+    } finally {
+      $("nlqSubmitBtn").disabled = false;
+      $("nlqSubmitBtn").textContent = "Query Vault";
+    }
+  }
+
+  $("nlqForm")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    runNlqQuery($("nlqInput").value);
+  });
+  document.querySelectorAll(".nlq-preset").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("nlqInput").value = btn.textContent;
+      runNlqQuery(btn.textContent);
+    });
+  });
+
+  // --- Visual Risk Heatmap ---
+  function renderRiskHeatmap() {
+    const container = $("riskHeatmapContainer");
+    if (!container) return;
+    if (!state.documents.length) {
+      container.innerHTML = `<div class="muted">Upload or scan policies to populate the cross-portfolio Risk Heatmap.</div>`;
+      return;
+    }
+
+    const hmClass = (v) => (v >= 70 ? "hm-high" : v >= 40 ? "hm-med" : "hm-low");
+    const rows = state.documents
+      .map((d) => {
+        const dims = d.analysis?.risk_dimensions || {};
+        const vals = [
+          dims.data_monetization ?? 20,
+          dims.legal_waivers ?? 20,
+          dims.billing_traps ?? 15,
+          dims.unilateral_control ?? 20,
+          dims.retention_telemetry ?? 20,
+        ];
+        return `
+          <tr class="heatmap-row" data-doc="${escapeHtml(d.document_id)}">
+            <td><strong>${escapeHtml(d.filename)}</strong><div class="muted" style="font-size:11px;">${escapeHtml(d.category)}</div></td>
+            ${vals.map((v) => `<td><div class="heatmap-cell ${hmClass(Number(v))}">${v}</div></td>`).join("")}
+            <td><div class="heatmap-cell ${hmClass(Number(d.risk_score))}">${d.risk_score}</div></td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    container.innerHTML = `
+      <table class="heatmap-table">
+        <thead>
+          <tr>
+            <th>Policy Document</th>
+            <th>Data Sharing</th>
+            <th>Legal Waivers</th>
+            <th>Billing Traps</th>
+            <th>Unilateral</th>
+            <th>Telemetry</th>
+            <th>Total Risk</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    `;
+    container.querySelectorAll(".heatmap-row").forEach((r) => {
+      r.addEventListener("click", () => {
+        switchView("analyzer");
+        selectDocument(r.dataset.doc);
+      });
+    });
+  }
+
+  $("refreshTelemetryBtn")?.addEventListener("click", () => {
+    loadSecurityOverview();
+    renderRiskHeatmap();
+    showToast("Telemetry synchronized.");
+  });
+
+  // --- Automated Remediation Workflows ---
+  let activeRemediation = null;
+
+  async function loadDocumentRemediation(docId) {
+    try {
+      const res = await apiFetch(`/documents/${docId}/remediation`);
+      if (!res.ok) return;
+      activeRemediation = await res.json();
+      renderRemediationPanel();
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  function renderRemediationPanel() {
+    if (!activeRemediation) return;
+    const { remediation_id, original_risk_score, projected_risk_score, plan } = activeRemediation;
+    $("remediationScoreLine").textContent =
+      `Original Risk: ${original_risk_score}/100 → Projected After Remediation: ${projected_risk_score}/100`;
+    $("remediationSummary").textContent = plan.summary || "";
+
+    const items = plan.items || [];
+    $("remediationList").innerHTML = items
+      .map(
+        (it) => `
+      <div class="flag-card ${escapeHtml(it.severity)}">
+        <div class="flag-head">
+          <strong>${escapeHtml(it.title)}</strong>
+          <span class="pill pill-${it.status === "applied" ? "low" : it.status === "dismissed" ? "neutral" : "med"}">${escapeHtml(it.status.toUpperCase())} • -${it.impact_points} pts</span>
+        </div>
+        <div class="muted" style="margin-bottom:6px;">Framework: <b>${escapeHtml(it.target_framework)}</b> — ${escapeHtml(it.current_gap)}</div>
+        <div class="flag-quote">${escapeHtml(it.suggested_clause_rewrite)}</div>
+        <div class="webhook-actions" style="margin-top:8px;">
+          <button type="button" class="btn btn-secondary btn-xs rem-act" data-rem="${escapeHtml(remediation_id)}" data-item="${escapeHtml(it.id)}" data-status="applied">Mark Applied</button>
+          <button type="button" class="btn btn-ghost btn-xs rem-act" data-rem="${escapeHtml(remediation_id)}" data-item="${escapeHtml(it.id)}" data-status="dismissed">Dismiss</button>
+        </div>
+      </div>
+    `
+      )
+      .join("");
+
+    $("remediationList").querySelectorAll(".rem-act").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const res = await apiFetch(`/remediations/${btn.dataset.rem}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ item_id: btn.dataset.item, status: btn.dataset.status }),
+        });
+        const data = await res.json();
+        if (!res.ok) return showToast(data.detail || "Unable to update remediation.", true);
+        activeRemediation = data;
+        renderRemediationPanel();
+        showToast(`Remediation updated (Projected risk: ${data.projected_risk_score}/100)`);
+      });
+    });
+  }
+
+  $("regenRemediationBtn")?.addEventListener("click", async () => {
+    if (!state.activeDocId) return;
+    const res = await apiFetch(`/documents/${state.activeDocId}/remediate`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) return showToast(data.detail || "Remediation failed.", true);
+    activeRemediation = data;
+    renderRemediationPanel();
+    showToast("Regenerated automated remediation playbook.");
+  });
+
+  $("copyAddendumBtn")?.addEventListener("click", async () => {
+    const addendum = activeRemediation?.plan?.compliant_addendum;
+    if (!addendum) return;
+    try {
+      await navigator.clipboard.writeText(addendum);
+      showToast("Compliant policy addendum copied to clipboard.");
+    } catch {
+      showToast("Clipboard blocked.", true);
+    }
+  });
+
+  // --- Dedicated Compliance View (SOC 2, GDPR, CCPA, ISO 27001) ---
+  async function loadComplianceOverview() {
+    try {
+      const res = await apiFetch("/compliance/overview");
+      if (!res.ok) return;
+      const data = await res.json();
+
+      $("complianceFrameworkCards").innerHTML = (data.frameworks || [])
+        .map((fw) => {
+          const cls = fw.readiness_pct >= 80 ? "low" : fw.readiness_pct >= 60 ? "med" : "high";
+          return `
+          <div class="comp-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <strong>${escapeHtml(fw.name)}</strong>
+              <span class="pill pill-${cls}">${fw.readiness_pct}%</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" style="width:${fw.readiness_pct}%"></div></div>
+            <div class="muted" style="font-size:12px;">${escapeHtml(fw.status)} • ${fw.gaps} gap(s)</div>
+            <div class="muted" style="font-size:11.5px;">${escapeHtml(fw.notes)}</div>
+          </div>
+        `;
+        })
+        .join("");
+
+      $("soc2TableBody").innerHTML = (data.soc2_controls || [])
+        .map(
+          (c) => `
+        <tr>
+          <td data-label="Control"><strong class="mono-code">${escapeHtml(c.control_id)}</strong></td>
+          <td data-label="Domain">${escapeHtml(c.domain)}</td>
+          <td data-label="Requirement">${escapeHtml(c.requirement)}</td>
+          <td data-label="Status"><span class="pill pill-${c.status === "Passing" ? "low" : c.status === "Gap Detected" ? "high" : "med"}">${escapeHtml(c.status)}</span></td>
+          <td data-label="Evidence" class="muted">${escapeHtml(c.evidence)}</td>
+        </tr>
+      `
+        )
+        .join("");
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  $("refreshComplianceBtn")?.addEventListener("click", loadComplianceOverview);
+
+  // --- RBAC User Manager & CI/CD Pipeline Hooks ---
+  async function loadCicdAndRbac() {
+    const role = (state.user?.role || "analyst").toLowerCase();
+    if (role !== "admin") {
+      if ($("rbacUsersList")) {
+        $("rbacUsersList").innerHTML = `<div class="muted">Signed in as <b>${escapeHtml(role)}</b>. Least-privilege RBAC restricts user role management to <b>admin</b> accounts.</div>`;
+      }
+      if ($("cicdTokensList")) {
+        $("cicdTokensList").innerHTML = `<div class="muted">CI/CD token provisioning requires <b>admin</b> role.</div>`;
+      }
+      return;
+    }
+
+    try {
+      const [usersRes, ciRes] = await Promise.all([apiFetch("/admin/users"), apiFetch("/cicd/tokens")]);
+      if (usersRes.ok) {
+        const users = await usersRes.json();
+        $("rbacUsersList").innerHTML = users
+          .map(
+            (u) => `
+          <div class="defense-item">
+            <div style="min-width:0;">
+              <strong>${escapeHtml(u.email)}</strong>
+              <div class="muted">${u.is_self ? "Current Session • " : ""}Role: <b>${escapeHtml(u.role)}</b></div>
+            </div>
+            <select class="rbac-role-select" data-user="${escapeHtml(u.id)}" style="width:auto;padding:5px 8px;font-size:12px;" ${u.is_self ? "disabled title='Cannot change own role'" : ""}>
+              <option value="admin" ${u.role === "admin" ? "selected" : ""}>admin</option>
+              <option value="analyst" ${u.role === "analyst" ? "selected" : ""}>analyst</option>
+              <option value="viewer" ${u.role === "viewer" ? "selected" : ""}>viewer</option>
+            </select>
+          </div>
+        `
+          )
+          .join("");
+
+        $("rbacUsersList").querySelectorAll(".rbac-role-select").forEach((sel) => {
+          sel.addEventListener("change", async () => {
+            const r = await apiFetch(`/admin/users/${sel.dataset.user}/role`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ role: sel.value }),
+            });
+            const d = await r.json();
+            if (!r.ok) return showToast(d.detail || "Role update failed.", true);
+            showToast(`Updated ${d.email} to ${d.role}`);
+            loadSecurityOverview();
+          });
+        });
+      }
+
+      if (ciRes.ok) {
+        const tokens = await ciRes.json();
+        $("cicdTokensList").innerHTML = tokens.length
+          ? tokens
+              .map(
+                (t) => `
+            <div class="defense-item">
+              <div style="min-width:0;">
+                <strong>${escapeHtml(t.name)}</strong>
+                <div class="mono-code">${escapeHtml(t.token_prefix)} • Max Risk &lt; ${t.max_risk_threshold}</div>
+              </div>
+              <button type="button" class="btn btn-danger btn-xs ci-del" data-id="${escapeHtml(t.id)}">Revoke</button>
+            </div>
+          `
+              )
+              .join("")
+          : `<div class="muted">No CI/CD tokens generated yet.</div>`;
+
+        $("cicdTokensList").querySelectorAll(".ci-del").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const r = await apiFetch(`/cicd/tokens/${btn.dataset.id}`, { method: "DELETE" });
+            if (r.ok) {
+              showToast("CI/CD token revoked.");
+              loadCicdAndRbac();
+            }
+          });
+        });
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  $("cicdTokenForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await apiFetch("/cicd/tokens", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: $("ciNameInput").value.trim(),
+          max_risk_threshold: Number($("ciThresholdInput").value || 70),
+          fail_on_high_severity: $("ciFailHighSelect").value === "true",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "CI token creation failed.");
+      $("ciNameInput").value = "";
+      $("ciTokenValue").textContent = data.ci_token;
+      $("ciTokenBanner").classList.remove("hidden");
+      showToast("CI/CD pipeline token generated.");
+      loadCicdAndRbac();
+      loadSecurityOverview();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $("copyCiTokenBtn")?.addEventListener("click", async () => {
+    const val = $("ciTokenValue").textContent;
+    if (val) await navigator.clipboard.writeText(val).catch(() => {});
+    showToast("CI/CD token copied.");
+  });
+
+  $("runCiSimBtn")?.addEventListener("click", async () => {
+    const filename = $("ciSimFileInput").value.trim() || "PRIVACY.md";
+    const content = $("ciSimTextInput").value.trim();
+    const out = $("ciSimOutput");
+    out.classList.remove("hidden");
+    out.textContent = "Running real-time CI/CD gate...";
+    try {
+      const res = await apiFetch("/cicd/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename, content, branch: "main" }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "CI/CD validation failed.");
+      const pass = data.gate_status === "PASS";
+      out.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>Gate Verdict: <span class="pill pill-${pass ? "low" : "high"}">${data.gate_status} (exit ${data.exit_code})</span></strong>
+          <span>Risk: ${data.risk_score}/100</span>
+        </div>
+        <div class="muted" style="margin-top:6px;">Category: ${escapeHtml(data.category)} • Blocking Flags: ${(data.blocking_flags || []).length}</div>
+      `;
+      loadSecurityOverview();
+    } catch (err) {
+      out.innerHTML = `<span class="danger-text">${escapeHtml(err.message)}</span>`;
+    }
+  });
+
   // --- Command Palette (Ctrl+K) ---
   function openCmdPalette() {
     if (!state.accessToken) return;
@@ -1278,9 +1754,11 @@
   function renderCmdItems(filter) {
     const q = filter.trim().toLowerCase();
     const actions = [
-      { label: "Go to Policy Analyzer", hint: "View", run: () => switchView("analyzer") },
-      { label: "Go to Policy Compare", hint: "View", run: () => switchView("compare") },
-      { label: "Go to Security & Audit", hint: "View", run: () => switchView("security") },
+      { label: "Go to Policy Analyzer & Remediate", hint: "View", run: () => switchView("analyzer") },
+      { label: "Go to Risk Heatmap & Telemetry", hint: "View", run: () => switchView("telemetry") },
+      { label: "Go to Inline Policy Compare", hint: "View", run: () => switchView("compare") },
+      { label: "Go to Compliance Hub (SOC 2)", hint: "View", run: () => switchView("compliance") },
+      { label: "Go to Security, RBAC & CI/CD", hint: "View", run: () => switchView("security") },
       { label: "Open Account & Password Settings", hint: "Security", run: openAccountModal },
       ...state.documents.map((d) => ({
         label: `Open Policy: ${d.filename}`,

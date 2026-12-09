@@ -398,3 +398,153 @@ def test_realtime_webhooks_hmac_ssrf_and_audit_pdf():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_rbac_nlq_remediation_compliance_and_cicd_gate():
+    # Register a brand-new analyst user (since an admin already exists from earlier tests)
+    # Also test alice@example.com who was first registered (admin)
+    admin_login = client.post(
+        "/api/v1/auth/login",
+        json={"email": "alice@example.com", "password": "NewStrongPass456!"},
+    )
+    assert admin_login.status_code == 200, admin_login.text
+    assert admin_login.json()["user"]["role"] == "admin"
+    admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+    viewer_reg = _register_and_login("rbac_viewer@example.com", "ViewerPass123!")
+    assert viewer_reg["user"]["role"] == "analyst"
+    viewer_id = viewer_reg["user"]["id"]
+    old_viewer_headers = {"Authorization": f"Bearer {viewer_reg['access_token']}"}
+
+    # Analyst cannot access admin-only endpoints
+    assert client.get("/api/v1/admin/users", headers=old_viewer_headers).status_code == 403
+    assert client.post(
+        "/api/v1/cicd/tokens",
+        headers=old_viewer_headers,
+        json={"name": "unauth-ci", "max_risk_threshold": 70},
+    ).status_code == 403
+
+    # Admin lists users and demotes analyst -> viewer
+    users_resp = client.get("/api/v1/admin/users", headers=admin_headers)
+    assert users_resp.status_code == 200
+    assert any(u["id"] == viewer_id for u in users_resp.json())
+
+    demote = client.patch(
+        f"/api/v1/admin/users/{viewer_id}/role",
+        headers=admin_headers,
+        json={"role": "viewer"},
+    )
+    assert demote.status_code == 200
+    assert demote.json()["role"] == "viewer"
+
+    # Old viewer token invalidated on role change
+    assert client.get("/api/v1/auth/me", headers=old_viewer_headers).status_code == 401
+
+    viewer_login = client.post(
+        "/api/v1/auth/login",
+        json={"email": "rbac_viewer@example.com", "password": "ViewerPass123!"},
+    )
+    assert viewer_login.status_code == 200
+    viewer_headers = {"Authorization": f"Bearer {viewer_login.json()['access_token']}"}
+    assert viewer_login.json()["user"]["role"] == "viewer"
+
+    # Viewer can read, but is strictly blocked (403) from mutating endpoints
+    assert client.get("/api/v1/documents", headers=viewer_headers).status_code == 200
+    assert client.get("/api/v1/compliance/overview", headers=viewer_headers).status_code == 200
+    assert client.post(
+        "/api/v1/documents/scan-text",
+        headers=viewer_headers,
+        json={"title": "Blocked", "text": "x" * 60},
+    ).status_code == 403
+
+    # Strict input validation (extra="forbid")
+    assert client.post(
+        "/api/v1/nlq/query",
+        headers=admin_headers,
+        json={"query": "privacy", "unexpected_field": True},
+    ).status_code == 422
+
+    # Admin scans a risky policy, runs NLQ, Remediation, Compliance, and CI/CD Validation
+    risky_scan = client.post(
+        "/api/v1/documents/scan-text",
+        headers=admin_headers,
+        json={
+            "title": "Vendor AdTech Policy",
+            "text": (
+                "We may sell your personal data to third-party data brokers, enforce mandatory binding arbitration, "
+                "and auto-renew subscriptions with no refunds."
+            ),
+        },
+    )
+    assert risky_scan.status_code == 200
+    doc_id = risky_scan.json()["document_id"]
+
+    # NLQ across vault
+    nlq = client.post(
+        "/api/v1/nlq/query",
+        headers=admin_headers,
+        json={"query": "Show high risk privacy policies with arbitration"},
+    )
+    assert nlq.status_code == 200
+    assert any(m["document_id"] == doc_id for m in nlq.json()["matched_documents"])
+
+    # Automated Remediation
+    rem_get = client.get(f"/api/v1/documents/{doc_id}/remediation", headers=admin_headers)
+    assert rem_get.status_code == 200
+    rem_id = rem_get.json()["remediation_id"]
+    first_item_id = rem_get.json()["plan"]["items"][0]["id"]
+    orig_score = rem_get.json()["original_risk_score"]
+
+    rem_patch = client.patch(
+        f"/api/v1/remediations/{rem_id}",
+        headers=admin_headers,
+        json={"item_id": first_item_id, "status": "applied"},
+    )
+    assert rem_patch.status_code == 200
+    assert rem_patch.json()["projected_risk_score"] < orig_score
+
+    # Compliance Hub (SOC 2)
+    comp = client.get("/api/v1/compliance/overview", headers=admin_headers)
+    assert comp.status_code == 200
+    assert len(comp.json()["soc2_controls"]) == 5
+    assert any(fw["name"] == "SOC 2 Type II" for fw in comp.json()["frameworks"])
+
+    # CI/CD Pipeline Token & Real-Time Gate Validation
+    ci_tok = client.post(
+        "/api/v1/cicd/tokens",
+        headers=admin_headers,
+        json={"name": "GitHub Actions Gate", "max_risk_threshold": 60, "fail_on_high_severity": True},
+    )
+    assert ci_tok.status_code == 200
+    raw_ci_token = ci_tok.json()["ci_token"]
+    ci_token_id = ci_tok.json()["token_meta"]["id"]
+
+    gate_pass = client.post(
+        "/api/v1/cicd/validate",
+        headers={"X-CI-Token": raw_ci_token},
+        json={
+            "filename": "PRIVACY.md",
+            "content": "We comply with GDPR and SOC 2. We never sell personal data and support deletion within 15 days.",
+            "branch": "feature/gdpr",
+        },
+    )
+    assert gate_pass.status_code == 200
+    assert gate_pass.json()["gate_status"] == "PASS"
+    assert gate_pass.json()["exit_code"] == 0
+
+    gate_fail = client.post(
+        "/api/v1/cicd/validate",
+        headers={"X-CI-Token": raw_ci_token},
+        json={
+            "filename": "TERMS.md",
+            "content": "We sell personal data to data brokers, require binding arbitration, and auto-renew with no refunds.",
+            "branch": "main",
+        },
+    )
+    assert gate_fail.status_code == 200
+    assert gate_fail.json()["gate_status"] == "FAIL"
+    assert gate_fail.json()["exit_code"] == 1
+    assert len(gate_fail.json()["blocking_flags"]) >= 1
+    assert len(gate_fail.json()["remediation_preview"]) >= 1
+
+    assert client.delete(f"/api/v1/cicd/tokens/{ci_token_id}", headers=admin_headers).status_code == 200

@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Boolean,
+    text,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker
 from dotenv import load_dotenv
@@ -34,6 +35,7 @@ class User(Base):
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     email = Column(String, unique=True, index=True, nullable=False)
     full_name = Column(String, default="")
+    role = Column(String, default="admin", nullable=False)  # admin | analyst | viewer
     password_hash = Column(String, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
     token_version = Column(Integer, default=1, nullable=False)
@@ -125,8 +127,43 @@ class WebhookDeliveryLog(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
+class RemediationPlan(Base):
+    __tablename__ = "remediation_plans"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String, ForeignKey("users.id"), index=True, nullable=False)
+    doc_id = Column(String, ForeignKey("policy_documents.id"), index=True, nullable=False)
+    original_risk_score = Column(Integer, default=0, nullable=False)
+    projected_risk_score = Column(Integer, default=0, nullable=False)
+    encrypted_plan_json = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class CicdToken(Base):
+    __tablename__ = "cicd_tokens"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String, ForeignKey("users.id"), index=True, nullable=False)
+    name = Column(String, nullable=False)
+    token_hash = Column(String, unique=True, index=True, nullable=False)
+    token_prefix = Column(String, nullable=False)
+    max_risk_threshold = Column(Integer, default=70, nullable=False)
+    fail_on_high_severity = Column(Boolean, default=True, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False)
+    last_used_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
+    # Lightweight auto-migration for existing SQLite databases
+    if DATABASE_URL.startswith("sqlite"):
+        with engine.connect() as conn:
+            cols = [row[1] for row in conn.execute(text("PRAGMA table_info(users)")).fetchall()]
+            if "role" not in cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN role VARCHAR DEFAULT 'admin' NOT NULL"))
+                conn.commit()
 
 
 def purge_expired_revoked_tokens(db):

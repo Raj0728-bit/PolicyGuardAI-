@@ -5,10 +5,10 @@ import hashlib
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, Request, Query, BackgroundTasks
+from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, Request, Query, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, JSONResponse, Response, FileResponse
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, ConfigDict
 from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -26,8 +26,11 @@ from app.database import (
     SecurityAuditLog,
     WebhookConfig,
     WebhookDeliveryLog,
+    RemediationPlan,
+    CicdToken,
 )
 from app.security import (
+    VALID_ROLES,
     hash_password,
     verify_password,
     validate_password_strength,
@@ -35,6 +38,7 @@ from app.security import (
     create_refresh_token,
     decode_jwt_token,
     get_current_user,
+    require_roles,
     encrypt_text,
     decrypt_text,
     redact_pii,
@@ -47,6 +51,9 @@ from app.ai_engine import (
     analyze_policy_text,
     answer_policy_question,
     compare_two_policies,
+    run_vault_nlq,
+    generate_remediation_plan,
+    evaluate_compliance_posture,
     _get_gemini_client,
 )
 from app.webhooks import (
@@ -92,8 +99,14 @@ app.add_middleware(
 )
 
 
+FORCE_HTTPS = os.getenv("FORCE_HTTPS", "false").lower() == "true"
+
+
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    if FORCE_HTTPS and request.headers.get("x-forwarded-proto", "").lower() == "http":
+        return JSONResponse(status_code=403, content={"detail": "HTTPS is required in production."})
+
     content_length = request.headers.get("content-length")
     content_type = request.headers.get("content-type", "")
     if (
@@ -147,40 +160,79 @@ def _decrypt_doc_field(payload: str, user_id: str) -> str:
 
 # --- Request Schemas ---
 class AuthRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     email: EmailStr
     password: str
     full_name: str = ""
 
 
 class RefreshRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     refresh_token: str
 
 
 class LogoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     refresh_token: Optional[str] = None
 
 
 class ChangePasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     current_password: str
     new_password: str
 
 
 class RawTextScanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     title: str = Field(min_length=1, max_length=200)
     text: str = Field(min_length=50, max_length=500000)
     source_url: Optional[str] = None
 
 
 class QARequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     question: str = Field(min_length=2, max_length=2000)
 
 
 class CompareRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     doc_id_a: str
     doc_id_b: str
 
 
+class NLQRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(min_length=2, max_length=1000)
+
+
+class RemediationUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    item_id: str
+    status: str = Field(pattern="^(pending|applied|dismissed)$")
+
+
+class RoleUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: str = Field(pattern="^(admin|analyst|viewer)$")
+
+
+class CicdTokenCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=2, max_length=80)
+    max_risk_threshold: int = Field(default=70, ge=0, le=100)
+    fail_on_high_severity: bool = True
+
+
+class CicdValidateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    filename: str = Field(min_length=1, max_length=160)
+    content: str = Field(min_length=30, max_length=500000)
+    branch: str = Field(default="main", max_length=100)
+    commit_sha: str = Field(default="", max_length=64)
+
+
 class WebhookCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=80)
     target_url: str = Field(min_length=8, max_length=500)
     risk_threshold: int = Field(default=70, ge=0, le=100)
@@ -188,6 +240,7 @@ class WebhookCreateRequest(BaseModel):
 
 
 class WebhookUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: Optional[str] = Field(default=None, min_length=1, max_length=80)
     risk_threshold: Optional[int] = Field(default=None, ge=0, le=100)
     is_active: Optional[bool] = None
@@ -296,23 +349,27 @@ def register(request: Request, body: AuthRequest, db: Session = Depends(get_db))
     if db.query(User).filter(User.email == normalized_email).first():
         raise HTTPException(status_code=400, detail="Email already registered.")
 
+    has_admin = db.query(User).filter(User.role == "admin").first() is not None
+    assigned_role = "analyst" if has_admin else "admin"
+
     user = User(
         email=normalized_email,
         full_name=body.full_name.strip()[:80],
+        role=assigned_role,
         password_hash=hash_password(body.password),
     )
     db.add(user)
     db.commit()
     db.refresh(user)
 
-    _log_audit(db, "AUTH_REGISTER", request, user_id=user.id, detail="Account created")
-    access = create_access_token(user.id, user.email, user.token_version)
-    refresh = create_refresh_token(user.id, user.email, user.token_version)
+    _log_audit(db, "AUTH_REGISTER", request, user_id=user.id, detail=f"Account created (role={user.role})")
+    access = create_access_token(user.id, user.email, user.token_version, role=user.role)
+    refresh = create_refresh_token(user.id, user.email, user.token_version, role=user.role)
     return {
         "access_token": access,
         "refresh_token": refresh,
         "token_type": "bearer",
-        "user": {"id": user.id, "email": user.email, "full_name": user.full_name},
+        "user": {"id": user.id, "email": user.email, "full_name": user.full_name, "role": user.role},
     }
 
 
@@ -351,14 +408,14 @@ def login(request: Request, body: AuthRequest, db: Session = Depends(get_db)):
     user.locked_until = None
     db.commit()
 
-    _log_audit(db, "AUTH_LOGIN", request, user_id=user.id, detail="Successful sign-in")
-    access = create_access_token(user.id, user.email, user.token_version)
-    refresh = create_refresh_token(user.id, user.email, user.token_version)
+    _log_audit(db, "AUTH_LOGIN", request, user_id=user.id, detail=f"Successful sign-in (role={user.role})")
+    access = create_access_token(user.id, user.email, user.token_version, role=user.role)
+    refresh = create_refresh_token(user.id, user.email, user.token_version, role=user.role)
     return {
         "access_token": access,
         "refresh_token": refresh,
         "token_type": "bearer",
-        "user": {"id": user.id, "email": user.email, "full_name": user.full_name},
+        "user": {"id": user.id, "email": user.email, "full_name": user.full_name, "role": user.role},
     }
 
 
@@ -380,8 +437,8 @@ def refresh_tokens(request: Request, body: RefreshRequest, db: Session = Depends
         db.add(RevokedToken(jti=jti, expires_at=exp_dt))
         db.commit()
 
-    access = create_access_token(user.id, user.email, user.token_version)
-    refresh = create_refresh_token(user.id, user.email, user.token_version)
+    access = create_access_token(user.id, user.email, user.token_version, role=user.role)
+    refresh = create_refresh_token(user.id, user.email, user.token_version, role=user.role)
     return {"access_token": access, "refresh_token": refresh, "token_type": "bearer"}
 
 
@@ -437,8 +494,8 @@ def change_password(
     db.commit()
     _log_audit(db, "AUTH_PASSWORD_CHANGE", request, user_id=user["user_id"], detail="Password updated & prior sessions revoked")
 
-    access = create_access_token(db_user.id, db_user.email, db_user.token_version)
-    refresh = create_refresh_token(db_user.id, db_user.email, db_user.token_version)
+    access = create_access_token(db_user.id, db_user.email, db_user.token_version, role=db_user.role)
+    refresh = create_refresh_token(db_user.id, db_user.email, db_user.token_version, role=db_user.role)
     return {
         "status": "password_updated",
         "access_token": access,
@@ -467,17 +524,18 @@ def get_me(user: dict = Depends(get_current_user)):
         "user_id": user["user_id"],
         "email": user["email"],
         "full_name": user.get("full_name", ""),
+        "role": user.get("role", "analyst"),
     }
 
 
-# --- Document Upload & Webpage Scan ---
+# --- Document Upload & Webpage Scan (RBAC: admin / analyst) ---
 @app.post("/api/v1/documents/upload")
 @limiter.limit("25/hour")
 async def upload_document(
     request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     safe_name = sanitize_filename(file.filename)
@@ -574,7 +632,7 @@ def scan_webpage_text(
     request: Request,
     background_tasks: BackgroundTasks,
     body: RawTextScanRequest,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     """Used by the Chrome Extension, Web Paste Scanner, and Mobile Share Sheet."""
@@ -819,7 +877,7 @@ def ask_document(
     request: Request,
     doc_id: str,
     body: QARequest,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     doc = db.query(PolicyDocument).filter(
@@ -853,7 +911,7 @@ def ask_document(
 def compare_policies(
     request: Request,
     body: CompareRequest,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     if body.doc_id_a == body.doc_id_b:
@@ -890,10 +948,10 @@ def compare_policies(
 def delete_document(
     request: Request,
     doc_id: str,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
-    """Right-to-be-forgotten: purges encrypted DB record, Q&A history, AND vector embeddings."""
+    """Right-to-be-forgotten: purges encrypted DB record, Q&A history, remediation plans, AND vector embeddings."""
     doc = db.query(PolicyDocument).filter(
         PolicyDocument.id == doc_id, PolicyDocument.user_id == user["user_id"]
     ).first()
@@ -903,11 +961,414 @@ def delete_document(
     filename = doc.filename
     delete_document_chunks(doc_id)
     db.query(QAHistory).filter(QAHistory.doc_id == doc_id, QAHistory.user_id == user["user_id"]).delete()
+    db.query(RemediationPlan).filter(RemediationPlan.doc_id == doc_id, RemediationPlan.user_id == user["user_id"]).delete()
     db.delete(doc)
     db.commit()
 
     _log_audit(db, "DOC_PURGE", request, user_id=user["user_id"], detail=f"Right-to-be-forgotten purge: {filename}")
     return {"status": "deleted", "document_id": doc_id}
+
+
+# --- Natural Language Query (NLQ) Across Vault ---
+@app.post("/api/v1/nlq/query")
+@limiter.limit("60/hour")
+def nlq_vault_search(
+    request: Request,
+    body: NLQRequest,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    redacted_q, _, _ = redact_pii(body.query)
+    docs = (
+        db.query(PolicyDocument)
+        .filter(PolicyDocument.user_id == user["user_id"])
+        .order_by(PolicyDocument.created_at.desc())
+        .all()
+    )
+    docs_with_analysis = [
+        {
+            "document_id": d.id,
+            "filename": d.filename,
+            "category": d.category,
+            "risk_score": d.risk_score,
+            "risk_level": d.risk_level,
+            "analysis": json.loads(_decrypt_doc_field(d.encrypted_analysis_json, user["user_id"])),
+        }
+        for d in docs
+    ]
+    result = run_vault_nlq(user["user_id"], redacted_q, docs_with_analysis)
+    _log_audit(db, "NLQ_QUERY", request, user_id=user["user_id"], detail=f"NLQ: {redacted_q[:80]}")
+    return result
+
+
+# --- Automated Remediation Workflows ---
+def _build_and_save_remediation(doc: PolicyDocument, user_id: str, db: Session) -> dict:
+    analysis = json.loads(_decrypt_doc_field(doc.encrypted_analysis_json, user_id))
+    redacted_text = _decrypt_doc_field(doc.encrypted_text, user_id)
+    plan_data = generate_remediation_plan(doc.filename, analysis, redacted_text)
+
+    existing = db.query(RemediationPlan).filter(
+        RemediationPlan.doc_id == doc.id, RemediationPlan.user_id == user_id
+    ).first()
+    if existing:
+        db.delete(existing)
+        db.commit()
+
+    plan_row = RemediationPlan(
+        user_id=user_id,
+        doc_id=doc.id,
+        original_risk_score=doc.risk_score,
+        projected_risk_score=doc.risk_score,
+        encrypted_plan_json=encrypt_text(json.dumps(plan_data), aad=user_id),
+    )
+    db.add(plan_row)
+    db.commit()
+    db.refresh(plan_row)
+    return {
+        "remediation_id": plan_row.id,
+        "doc_id": doc.id,
+        "original_risk_score": plan_row.original_risk_score,
+        "projected_risk_score": plan_row.projected_risk_score,
+        "plan": plan_data,
+        "updated_at": plan_row.updated_at.isoformat(),
+    }
+
+
+@app.get("/api/v1/documents/{doc_id}/remediation")
+def get_document_remediation(
+    doc_id: str,
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    doc = db.query(PolicyDocument).filter(
+        PolicyDocument.id == doc_id, PolicyDocument.user_id == user["user_id"]
+    ).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    plan_row = db.query(RemediationPlan).filter(
+        RemediationPlan.doc_id == doc_id, RemediationPlan.user_id == user["user_id"]
+    ).first()
+    if not plan_row:
+        return _build_and_save_remediation(doc, user["user_id"], db)
+
+    return {
+        "remediation_id": plan_row.id,
+        "doc_id": doc.id,
+        "original_risk_score": plan_row.original_risk_score,
+        "projected_risk_score": plan_row.projected_risk_score,
+        "plan": json.loads(_decrypt_doc_field(plan_row.encrypted_plan_json, user["user_id"])),
+        "updated_at": plan_row.updated_at.isoformat(),
+    }
+
+
+@app.post("/api/v1/documents/{doc_id}/remediate")
+@limiter.limit("30/hour")
+def generate_document_remediation(
+    request: Request,
+    doc_id: str,
+    user: dict = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+):
+    doc = db.query(PolicyDocument).filter(
+        PolicyDocument.id == doc_id, PolicyDocument.user_id == user["user_id"]
+    ).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    res = _build_and_save_remediation(doc, user["user_id"], db)
+    _log_audit(db, "REMEDIATION_GENERATED", request, user_id=user["user_id"], detail=f"Generated remediation for {doc.filename}")
+    return res
+
+
+@app.patch("/api/v1/remediations/{rem_id}")
+def update_remediation_status(
+    request: Request,
+    rem_id: str,
+    body: RemediationUpdateRequest,
+    user: dict = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+):
+    plan_row = db.query(RemediationPlan).filter(
+        RemediationPlan.id == rem_id, RemediationPlan.user_id == user["user_id"]
+    ).first()
+    if not plan_row:
+        raise HTTPException(status_code=404, detail="Remediation plan not found.")
+
+    plan_data = json.loads(_decrypt_doc_field(plan_row.encrypted_plan_json, user["user_id"]))
+    found = False
+    applied_reduction = 0
+    for item in plan_data.get("items", []):
+        if item.get("id") == body.item_id:
+            item["status"] = body.status
+            found = True
+        if item.get("status") == "applied":
+            applied_reduction += int(item.get("impact_points", 10))
+
+    if not found:
+        raise HTTPException(status_code=404, detail="Remediation item not found.")
+
+    plan_row.projected_risk_score = max(5, plan_row.original_risk_score - applied_reduction)
+    plan_row.encrypted_plan_json = encrypt_text(json.dumps(plan_data), aad=user["user_id"])
+    plan_row.updated_at = datetime.now(timezone.utc)
+    db.commit()
+
+    _log_audit(db, "REMEDIATION_UPDATED", request, user_id=user["user_id"], detail=f"{body.item_id} -> {body.status} (projected risk={plan_row.projected_risk_score})")
+    return {
+        "remediation_id": plan_row.id,
+        "original_risk_score": plan_row.original_risk_score,
+        "projected_risk_score": plan_row.projected_risk_score,
+        "plan": plan_data,
+    }
+
+
+# --- Dedicated Compliance Views (SOC 2, GDPR, CCPA, ISO 27001) ---
+@app.get("/api/v1/compliance/overview")
+def compliance_overview(
+    user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    docs = (
+        db.query(PolicyDocument)
+        .filter(PolicyDocument.user_id == user["user_id"])
+        .order_by(PolicyDocument.created_at.desc())
+        .all()
+    )
+    docs_with_analysis = [
+        {
+            "document_id": d.id,
+            "filename": d.filename,
+            "category": d.category,
+            "risk_score": d.risk_score,
+            "risk_level": d.risk_level,
+            "analysis": json.loads(_decrypt_doc_field(d.encrypted_analysis_json, user["user_id"])),
+        }
+        for d in docs
+    ]
+    return evaluate_compliance_posture(docs_with_analysis)
+
+
+# --- CI/CD Pipeline Hooks for Real-Time Security Validation ---
+@app.get("/api/v1/cicd/tokens")
+def list_cicd_tokens(
+    user: dict = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.query(CicdToken)
+        .filter(CicdToken.user_id == user["user_id"])
+        .order_by(CicdToken.created_at.desc())
+        .all()
+    )
+    return [
+        {
+            "id": r.id,
+            "name": r.name,
+            "token_prefix": r.token_prefix,
+            "max_risk_threshold": r.max_risk_threshold,
+            "fail_on_high_severity": r.fail_on_high_severity,
+            "is_active": r.is_active,
+            "last_used_at": r.last_used_at.isoformat() if r.last_used_at else None,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@app.post("/api/v1/cicd/tokens")
+@limiter.limit("20/hour")
+def create_cicd_token(
+    request: Request,
+    body: CicdTokenCreateRequest,
+    user: dict = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    raw_token = f"pgci_{secrets.token_hex(24)}"
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    row = CicdToken(
+        user_id=user["user_id"],
+        name=body.name.strip(),
+        token_hash=token_hash,
+        token_prefix=raw_token[:12] + "...",
+        max_risk_threshold=body.max_risk_threshold,
+        fail_on_high_severity=body.fail_on_high_severity,
+        is_active=True,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+
+    _log_audit(db, "CICD_TOKEN_CREATED", request, user_id=user["user_id"], detail=f"Created CI/CD token '{row.name}' (max_risk={row.max_risk_threshold})")
+    return {
+        "token_meta": {
+            "id": row.id,
+            "name": row.name,
+            "token_prefix": row.token_prefix,
+            "max_risk_threshold": row.max_risk_threshold,
+            "fail_on_high_severity": row.fail_on_high_severity,
+            "is_active": row.is_active,
+            "created_at": row.created_at.isoformat(),
+        },
+        "ci_token": raw_token,
+    }
+
+
+@app.delete("/api/v1/cicd/tokens/{token_id}")
+def delete_cicd_token(
+    request: Request,
+    token_id: str,
+    user: dict = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    row = db.query(CicdToken).filter(CicdToken.id == token_id, CicdToken.user_id == user["user_id"]).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="CI/CD token not found.")
+    name = row.name
+    db.delete(row)
+    db.commit()
+    _log_audit(db, "CICD_TOKEN_REVOKED", request, user_id=user["user_id"], detail=f"Revoked CI/CD token '{name}'")
+    return {"status": "deleted", "token_id": token_id}
+
+
+@app.post("/api/v1/cicd/validate")
+@limiter.limit("120/hour")
+def cicd_validate_policy(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    body: CicdValidateRequest,
+    x_ci_token: Optional[str] = Header(default=None, alias="X-CI-Token"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    """CI/CD pipeline hook: validates policy diffs/files in real time using X-CI-Token or Bearer JWT."""
+    owner_user_id = None
+    max_threshold = 70
+    fail_on_high = True
+    gate_source = "jwt"
+
+    if x_ci_token:
+        thash = hashlib.sha256(x_ci_token.strip().encode("utf-8")).hexdigest()
+        ci_row = db.query(CicdToken).filter(CicdToken.token_hash == thash, CicdToken.is_active == True).first()  # noqa: E712
+        if not ci_row:
+            raise HTTPException(status_code=401, detail="Invalid or inactive X-CI-Token.")
+        ci_row.last_used_at = datetime.now(timezone.utc)
+        db.commit()
+        owner_user_id = ci_row.user_id
+        max_threshold = ci_row.max_risk_threshold
+        fail_on_high = ci_row.fail_on_high_severity
+        gate_source = f"ci:{ci_row.name}"
+    elif authorization and authorization.lower().startswith("bearer "):
+        token_str = authorization.split(" ", 1)[1].strip()
+        payload = decode_jwt_token(token_str, expected_type="access")
+        u = db.query(User).filter(User.id == payload["sub"]).first()
+        if not u or not u.is_active or u.role not in {"admin", "analyst"}:
+            raise HTTPException(status_code=403, detail="Insufficient permissions for CI/CD gate.")
+        owner_user_id = u.id
+    else:
+        raise HTTPException(status_code=401, detail="Provide X-CI-Token or Bearer Authorization header.")
+
+    safe_name = sanitize_filename(body.filename)
+    redacted_text, pii_count, pii_breakdown = redact_pii(body.content)
+    analysis = analyze_policy_text(redacted_text)
+    flags = analysis.get("red_flags", [])
+    high_flags = [f for f in flags if f.get("severity") == "High"]
+
+    blocked = (analysis["risk_score"] >= max_threshold) or (fail_on_high and len(high_flags) > 0)
+    gate_status = "FAIL" if blocked else "PASS"
+
+    _log_audit(
+        db,
+        "CICD_VALIDATION_BLOCK" if blocked else "CICD_VALIDATION_PASS",
+        request,
+        user_id=owner_user_id,
+        status="failed" if blocked else "success",
+        detail=f"{gate_source} [{body.branch}] {safe_name}: {gate_status} (risk={analysis['risk_score']}, high_flags={len(high_flags)})",
+    )
+
+    if blocked:
+        background_tasks.add_task(
+            dispatch_high_risk_webhooks,
+            owner_user_id,
+            f"cicd:{safe_name}",
+            f"[CI/CD:{body.branch}] {safe_name}",
+            analysis["category"],
+            analysis["risk_score"],
+            analysis["risk_level"],
+            pii_count,
+            analysis,
+        )
+
+    remediation = generate_remediation_plan(safe_name, analysis, redacted_text) if blocked else None
+    return {
+        "gate_status": gate_status,
+        "exit_code": 1 if blocked else 0,
+        "filename": safe_name,
+        "branch": body.branch,
+        "commit_sha": body.commit_sha,
+        "threshold": max_threshold,
+        "category": analysis["category"],
+        "risk_score": analysis["risk_score"],
+        "risk_level": analysis["risk_level"],
+        "pii_redacted": pii_count,
+        "pii_breakdown": pii_breakdown,
+        "blocking_flags": high_flags if fail_on_high else flags,
+        "remediation_preview": remediation["items"][:3] if remediation else [],
+    }
+
+
+# --- Admin RBAC Role Management ---
+@app.get("/api/v1/admin/users")
+def admin_list_users(
+    user: dict = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    users = db.query(User).order_by(User.created_at.asc()).all()
+    return [
+        {
+            "id": u.id,
+            "email": u.email,
+            "full_name": u.full_name,
+            "role": u.role,
+            "is_active": u.is_active,
+            "is_self": u.id == user["user_id"],
+            "created_at": u.created_at.isoformat(),
+        }
+        for u in users
+    ]
+
+
+@app.patch("/api/v1/admin/users/{target_user_id}/role")
+def admin_update_user_role(
+    request: Request,
+    target_user_id: str,
+    body: RoleUpdateRequest,
+    user: dict = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    if body.role not in VALID_ROLES:
+        raise HTTPException(status_code=400, detail="Invalid role.")
+    target = db.query(User).filter(User.id == target_user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    if target.role == "admin" and body.role != "admin":
+        admin_count = db.query(User).filter(User.role == "admin", User.is_active == True).count()  # noqa: E712
+        if admin_count <= 1:
+            raise HTTPException(status_code=400, detail="Cannot demote the last active admin.")
+
+    old_role = target.role
+    target.role = body.role
+    target.token_version += 1
+    db.commit()
+
+    _log_audit(
+        db,
+        "RBAC_ROLE_UPDATED",
+        request,
+        user_id=user["user_id"],
+        detail=f"Changed {target.email} role: {old_role} -> {body.role}",
+    )
+    return {"id": target.id, "email": target.email, "role": target.role}
 
 
 # --- Security & Portfolio Analytics ---
@@ -1161,7 +1622,7 @@ def list_webhooks(user: dict = Depends(get_current_user), db: Session = Depends(
 def create_webhook(
     request: Request,
     body: WebhookCreateRequest,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     try:
@@ -1205,7 +1666,7 @@ def create_webhook(
 def test_webhook(
     request: Request,
     webhook_id: str,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     hook = db.query(WebhookConfig).filter(
@@ -1237,7 +1698,7 @@ def update_webhook(
     request: Request,
     webhook_id: str,
     body: WebhookUpdateRequest,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     hook = db.query(WebhookConfig).filter(
@@ -1270,7 +1731,7 @@ def update_webhook(
 def delete_webhook(
     request: Request,
     webhook_id: str,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     hook = db.query(WebhookConfig).filter(
