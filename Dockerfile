@@ -15,8 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY /requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY /app ./app
-COPY web-app ./web-app
+COPY . .
+COPY . .
 
 # Non-root user for container security
 RUN useradd -m -u 10001 policyguard && mkdir -p /app/data && chown -R policyguard:policyguard /app
