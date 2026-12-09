@@ -12,11 +12,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libtesseract-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY backend/requirements.txt ./requirements.txt
+COPY /requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY backend/app ./app
-COPY COPY web-app ./web-app
+COPY /app ./app
+COPY web-app ./web-app
 
 # Non-root user for container security
 RUN useradd -m -u 10001 policyguard && mkdir -p /app/data && chown -R policyguard:policyguard /app
