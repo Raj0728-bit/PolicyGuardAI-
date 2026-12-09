@@ -1,6 +1,6 @@
 # Fly.io Production Deployment Configuration for PolicyGuard AI
 app = "policyguard-ai"
-primary_region = "iad"
+primary_region = "lhr"
 
 [build]
   dockerfile = "Dockerfile"
