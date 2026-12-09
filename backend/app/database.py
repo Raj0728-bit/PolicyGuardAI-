@@ -18,6 +18,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./policyguard.db")
+if DATABASE_URL.startswith("sqlite:///"):
+    _sqlite_path = DATABASE_URL.replace("sqlite:///", "", 1)
+    if _sqlite_path and _sqlite_path != ":memory:":
+        os.makedirs(os.path.dirname(os.path.abspath(_sqlite_path)), exist_ok=True)
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
 
 engine = create_engine(DATABASE_URL, connect_args=connect_args)

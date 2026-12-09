@@ -45,9 +45,18 @@ For the full technical reference and user manual, read [THE_POLICY_GUARD_WITH_AI
 
 ---
 
-## Production Deployment
+## Production Deployment (Fly.io, Render & Docker)
 
-- **Single-Container PaaS (Render / Railway / Fly.io):** Included [Dockerfile](Dockerfile), [Procfile](Procfile), and [render.yaml](render.yaml) serve both the Web Dashboard and FastAPI API on one port with `/api/v1/health` readiness probes.
+- **Fly.io Deployment (Clean Build `--no-cache`):**
+  Included [fly.toml](fly.toml) and [Dockerfile](Dockerfile) configure `1 GB` RAM (required for ChromaDB/ONNX), `/app/data` persistence, `--proxy-headers`, single-worker SQLite/Chroma safety, and `/api/v1/health` checks:
+  ```powershell
+  fly auth login
+  fly apps create policyguardai
+  fly volumes create policyguard_data --size 1 --region iad
+  fly secrets set ENVIRONMENT=production JWT_SECRET_KEY="<64-char-hex>" AES_ENCRYPTION_KEY="<b64-32-byte-key>" ALLOWED_ORIGINS="https://policyguardai.fly.dev"
+  fly deploy --no-cache
+  ```
+- **Single-Container PaaS (Render / Railway):** Included [Dockerfile](Dockerfile), [Procfile](Procfile), and [render.yaml](render.yaml) serve both the Web Dashboard and FastAPI API on one port with `/api/v1/health` readiness probes.
 - **Docker Compose (Backend + Nginx):**
   ```bash
   docker compose up -d --build

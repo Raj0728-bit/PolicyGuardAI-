@@ -41,6 +41,7 @@ _collection = None
 def get_collection():
     global _chroma_client, _collection
     if _collection is None:
+        os.makedirs(CHROMA_PATH, exist_ok=True)
         _chroma_client = chromadb.PersistentClient(path=CHROMA_PATH)
         _collection = _chroma_client.get_or_create_collection(name="policyguard_chunks")
     return _collection
